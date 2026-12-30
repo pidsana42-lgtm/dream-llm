@@ -14,6 +14,7 @@ Includes:
 from __future__ import annotations
 
 import warnings
+import weakref
 from pathlib import Path
 
 import torch
@@ -22,7 +23,13 @@ import torch.nn.functional as F
 
 from dream.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers, sample_bos_dreams
 from dream.quant import fit_group_qparams_mse, gptq_apply_hinv, prepare_hinv
-from dream.triton_kernel import can_use_triton_2bit, triton_2bit_linear
+from dream.triton_kernel import (
+    can_use_triton_2bit,
+    from_triton_layout,
+    supports_triton_layout,
+    to_triton_layout,
+    triton_2bit_linear,
+)
 
 
 def quant_int8_per_col(M: torch.Tensor) -> torch.Tensor:
@@ -32,7 +39,23 @@ def quant_int8_per_col(M: torch.Tensor) -> torch.Tensor:
 
 
 class SharedInt8Basis(nn.Module):
-    """Shared INT8 <BOS> core basis U (d_in x r) referenced across co-input projections or MoE experts."""
+    """Shared INT8 <BOS> core basis U (d_in x r) referenced across co-input projections or MoE experts.
+
+    Two inference caches make `z = x @ U` cheap. Neither is a buffer, so `state_dict()` only ever holds
+    `U_q` and `U_s`:
+
+    - `U` itself, dequantized to the dtype of `x` (`d_in * r * 2` bytes in FP16), so a projection is one
+      cuBLAS call. It is rebuilt when `U_q`/`U_s` are modified or replaced, or when the dtype changes.
+    - The last `z`: co-input projections (`q/k/v`, `gate/up`) receive the same tensor object `x`. A hit
+      requires the very same live tensor (`x_ref() is x`) at the same `_version`, never just an equal
+      `data_ptr()`, so memory recycled by the allocator cannot produce a stale hit. `x` is only weakly
+      referenced.
+    """
+
+    # Class-level defaults keep modules pickled by older versions loadable
+    _cache: tuple | None = None
+    _u_fp: torch.Tensor | None = None
+    _u_key: tuple | None = None
 
     def __init__(self, U_fp: torch.Tensor | None = None, shape: tuple[int, int] | None = None):
         super().__init__()
@@ -48,19 +71,124 @@ class SharedInt8Basis(nn.Module):
         else:
             raise ValueError("Provide either `U_fp` or `shape=(d_in, r)`.")
 
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for name in ("_cache", "_u_fp", "_u_key"):  # weak references cannot be pickled or deep-copied
+            state.pop(name, None)
+        return state
+
+    def _apply(self, fn, recurse=True):
+        self.clear_cache(basis=True)
+        return super()._apply(fn, recurse)
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self.clear_cache(basis=True)
+        super()._load_from_state_dict(*args, **kwargs)
+
+    def clear_cache(self, basis: bool = False) -> None:
+        """Forget the last projection and, with `basis=True`, the dequantized U as well."""
+        self._cache = None
+        if basis:
+            self._u_fp = self._u_key = None
+
+    def _dequantize(self, dtype: torch.dtype) -> torch.Tensor:
+        return (self.U_q.to(dtype) * self.U_s.to(dtype)).T.contiguous()
+
+    def basis_fp(self, dtype: torch.dtype) -> torch.Tensor:
+        """Return U as a `(r, d_in)` weight for `F.linear`, cached for one dtype at a time.
+
+        A compiled graph cannot check tensor versions, so it uses the U cached at trace time (or
+        dequantizes in the graph if there is none). After editing `U_q`/`U_s` by hand under
+        `torch.compile`, call `clear_cache(basis=True)`; `load_state_dict()` and `.to()` already do.
+        """
+        if torch.compiler.is_compiling():
+            u = self._u_fp
+            return u if u is not None and u.dtype == dtype else self._dequantize(dtype)
+        if self.U_q.is_inference() or self.U_s.is_inference():
+            return self._dequantize(dtype)  # inference tensors have no version counter to validate
+        key = self._u_key
+        if (
+            key is None
+            or key[0]() is not self.U_q
+            or key[1]() is not self.U_s
+            or key[2:] != (self.U_q._version, self.U_s._version, dtype)
+        ):
+            # Must be a normal tensor even if the first call happens under `torch.inference_mode()`
+            with torch.inference_mode(False), torch.no_grad():
+                u = self._dequantize(dtype)
+            if u.is_cuda:
+                # As for parameters: CUDA graphs then read it in place instead of copying it on every call
+                torch._dynamo.mark_static_address(u)
+            self._u_fp = u
+            self._u_key = (
+                weakref.ref(self.U_q),
+                weakref.ref(self.U_s),
+                self.U_q._version,
+                self.U_s._version,
+                dtype,
+            )
+        return self._u_fp
+
+    def _can_cache(self, x: torch.Tensor) -> bool:
+        # Inference tensors carry no version counter, so in-place edits would go unnoticed.
+        return not (
+            torch.is_grad_enabled()
+            or torch.is_inference_mode_enabled()
+            or torch.is_autocast_enabled()
+            or x.is_inference()
+            or self.U_q.is_inference()
+            or self.U_s.is_inference()
+        )
+
+    def _cached(self, x: torch.Tensor) -> torch.Tensor | None:
+        if self._cache is None:
+            return None
+        refs, versions, x_ptr, z = self._cache
+        if (
+            all(ref() is t for ref, t in zip(refs, (x, self.U_q, self.U_s)))
+            and versions == (x._version, self.U_q._version, self.U_s._version, z._version)
+            and x_ptr == x.data_ptr()  # catches `x.data = other`, which keeps identity and version
+        ):
+            return z
+        return None
+
     def project_x(self, x: torch.Tensor) -> torch.Tensor:
-        u_fp = self.U_q.to(x.dtype) * self.U_s.to(x.dtype)
-        return x @ u_fp
+        """Return `z = x @ U`, reusing the previous result when `x` is the same unmodified tensor.
+
+        The `z` cache is bypassed under autograd, autocast, `torch.inference_mode()` and `torch.compile`.
+        """
+        # `is_compiling()` comes first: it is a constant while tracing, so no cache code is traced.
+        use_cache = not torch.compiler.is_compiling() and self._can_cache(x)
+        if use_cache:
+            z = self._cached(x)
+            if z is not None:
+                return z
+        z = F.linear(x, self.basis_fp(x.dtype))
+        if use_cache:
+            self._cache = (
+                tuple(weakref.ref(t) for t in (x, self.U_q, self.U_s)),
+                (x._version, self.U_q._version, self.U_s._version, z._version),
+                x.data_ptr(),
+                z,
+            )
+        return z
 
 
 class RealPacked2BitLinear(nn.Module):
     """True bit-packed 2-bit linear layer (4 weights/byte uint8) + shared INT8 <BOS> Core A @ U^T.
 
     Automatically dispatches autoregressive decoding (`M <= 16`) on CUDA GPUs to the fused Triton
-    2-bit dequant-GEMV kernel (`dream.triton_kernel`) so packed weights are unpacked in GPU
-    registers without materializing FP16 matrices in VRAM. Falls back cleanly to PyTorch on CPU/MPS
+    2-bit dequant-GEMV kernel (`dream.triton_kernel`): residual, INT8 core and bias are evaluated in
+    a single launch without materializing FP16 matrices in VRAM. Falls back cleanly to PyTorch on CPU/MPS
     or large prefill batches (`M > 16`, where cuBLAS GEMM amortizes unpacking).
+
+    The first eager forward on a CUDA GPU with Triton converts `qweight`, `scales`, `zeros` and `A_q` IN
+    PLACE to the kernel's coalesced layout (see `dream.triton_kernel`), so no second copy stays in VRAM.
+    `state_dict()` still emits the row-major checkpoint format (converted on the CPU), and
+    `load_state_dict()` accepts it in either state.
     """
+
+    _triton_layout: bool = False  # class-level default keeps modules pickled by older versions loadable
 
     def __init__(
         self,
@@ -124,31 +252,105 @@ class RealPacked2BitLinear(nn.Module):
             self.A_q = None
             self.A_s = None
 
+    def _layout_buffers(self) -> dict[str, torch.Tensor | None]:
+        return {"qweight": self.qweight, "scales": self.scales, "zeros": self.zeros, "A_q": self.A_q}
+
+    def _row_major(self, device: str | torch.device | None = None) -> dict[str, torch.Tensor | None]:
+        """Weight buffers in the `(d_out, ...)` checkpoint format, whatever the current layout is."""
+        bufs = self._layout_buffers()
+        if device is not None:
+            bufs = {k: None if t is None else t.to(device) for k, t in bufs.items()}
+        return from_triton_layout(**bufs, d_out=self.d_out, d_in=self.d_in) if self._triton_layout else bufs
+
+    def _coalesced(self) -> dict[str, torch.Tensor | None]:
+        """Weight buffers in the Triton layout, whatever the current layout is."""
+        bufs = self._layout_buffers()
+        return bufs if self._triton_layout else to_triton_layout(**bufs, group_size=self.group_size)
+
+    def _set_layout(self, triton: bool) -> None:
+        """Replace the weight buffers by their converted version; the old ones are freed."""
+        if triton == self._triton_layout:
+            return
+        # Buffers must stay normal tensors even if the first call happens under `torch.inference_mode()`
+        with torch.inference_mode(False), torch.no_grad():
+            bufs = self._coalesced() if triton else self._row_major()
+        for name, t in bufs.items():
+            setattr(self, name, t)
+        self._triton_layout = triton
+
+    def prepare_for_triton(self) -> None:
+        """Convert the weights to the coalesced layout now, if this layer can use the Triton kernel."""
+        if self.use_triton and supports_triton_layout(self.qweight, self.group_size):
+            self._set_layout(True)
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self._triton_layout:
+            # Convert on the CPU: a whole-model `state_dict()` must not duplicate the weights in VRAM
+            for name, t in self._row_major(device="cpu").items():
+                if t is not None:
+                    destination[prefix + name] = t
+
+    def _load_from_state_dict(self, *args, **kwargs):
+        self._set_layout(False)  # checkpoints are row-major; the next forward converts again
+        super()._load_from_state_dict(*args, **kwargs)
+
     def unpack_residual(self, dtype: torch.dtype) -> torch.Tensor:
-        b0 = (self.qweight & 0x03).to(dtype)
-        b1 = ((self.qweight >> 2) & 0x03).to(dtype)
-        b2 = ((self.qweight >> 4) & 0x03).to(dtype)
-        b3 = ((self.qweight >> 6) & 0x03).to(dtype)
+        """Dequantize the 2-bit residual to a dense `(d_out, d_in)` matrix."""
+        bufs = self._row_major()
+        qweight, scales, zeros = bufs["qweight"], bufs["scales"], bufs["zeros"]
+        b0 = (qweight & 0x03).to(dtype)
+        b1 = ((qweight >> 2) & 0x03).to(dtype)
+        b2 = ((qweight >> 4) & 0x03).to(dtype)
+        b3 = ((qweight >> 6) & 0x03).to(dtype)
         q = torch.stack([b0, b1, b2, b3], dim=-1).reshape(self.d_out, -1)[:, : self.d_in]
         pad = (self.group_size - (self.d_in % self.group_size)) % self.group_size
         if pad > 0:
             q = F.pad(q, (0, pad))
         qg = q.view(self.d_out, -1, self.group_size)
-        return ((qg - self.zeros.to(dtype).unsqueeze(-1)) * self.scales.to(dtype).unsqueeze(-1)).reshape(self.d_out, -1)[:, : self.d_in]
+        return ((qg - zeros.to(dtype).unsqueeze(-1)) * scales.to(dtype).unsqueeze(-1)).reshape(self.d_out, -1)[:, : self.d_in]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        has_core = self.A_q is not None and self.shared_basis is not None
+        if not torch.compiler.is_compiling():
+            # Also on prefill, which usually runs eagerly: a decode step compiled later finds the layout ready
+            self.prepare_for_triton()
         if self.use_triton and can_use_triton_2bit(x, self.qweight, self.group_size):
-            y = triton_2bit_linear(
-                x, self.qweight, self.scales, self.zeros, self.d_in, self.group_size, bias=self.bias
+            bufs = self._coalesced()
+            return triton_2bit_linear(
+                x,
+                bufs["qweight"],
+                bufs["scales"],
+                bufs["zeros"],
+                self.d_out,
+                self.group_size,
+                bias=self.bias,
+                z=self.shared_basis.project_x(x) if has_core else None,
+                A_q=bufs["A_q"] if has_core else None,
+                A_s=self.A_s if has_core else None,
             )
-        else:
-            w = self.unpack_residual(x.dtype)
-            y = F.linear(x, w, self.bias.to(x.dtype) if self.bias is not None else None)
-        if self.A_q is not None and self.shared_basis is not None:
+        w = self.unpack_residual(x.dtype)
+        y = F.linear(x, w, self.bias.to(x.dtype) if self.bias is not None else None)
+        if has_core:
             z = self.shared_basis.project_x(x)
-            a_fp = self.A_q.to(x.dtype) * self.A_s.to(x.dtype)
-            y = y + F.linear(z, a_fp)
+            a_q = self.A_q.T[: self.d_out] if self._triton_layout else self.A_q
+            y = y + F.linear(z, a_q.to(x.dtype) * self.A_s.to(x.dtype))
         return y
+
+
+@torch.no_grad()
+def prepare_for_triton(model: nn.Module, dtype: torch.dtype = torch.float16) -> nn.Module:
+    """Eagerly build what the first CUDA forward would build lazily, for activations of `dtype`.
+
+    Only needed before `torch.compile` when no eager forward (such as the prefill) runs first: a graph
+    traced on an unprepared model stays correct, but redoes the layout conversion on every call.
+    """
+    for mod in model.modules():
+        if isinstance(mod, RealPacked2BitLinear):
+            mod.prepare_for_triton()
+        elif isinstance(mod, SharedInt8Basis):
+            mod.basis_fp(dtype)
+    return model
 
 
 @torch.no_grad()
@@ -473,7 +675,7 @@ def save_dreamsplit_2bit(
                     basis_id_map[ptr] = f"b{len(basis_id_map)}"
                     bases_meta[basis_id_map[ptr]] = [int(x) for x in mod.shared_basis.U_q.shape]
                 bid = basis_id_map[ptr]
-                r = int(mod.A_q.shape[1]) if mod.A_q is not None else 0
+                r = int(mod.A_s.numel()) if mod.A_q is not None else 0
             packed_meta[name] = {
                 "d_out": int(mod.d_out),
                 "d_in": int(mod.d_in),

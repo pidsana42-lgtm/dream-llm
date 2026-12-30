@@ -1,6 +1,6 @@
 """dream — Unified Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs."""
 
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 from dream.bos import (
     collect_layer_hessians,
@@ -24,6 +24,7 @@ from dream.split import (
     dreamsplit_quantize_moe_experts,
     load_dreamsplit_2bit,
     pack_model_dreamsplit_2bit,
+    prepare_for_triton,
     save_dreamsplit_2bit,
 )
 from dream.triton_kernel import TRITON_AVAILABLE, triton_2bit_linear
@@ -54,6 +55,7 @@ __all__ = [
     "dreamsplit_quantize_matrix",
     "dreamsplit_quantize_moe_experts",
     "pack_model_dreamsplit_2bit",
+    "prepare_for_triton",
     "save_dreamsplit_2bit",
     "load_dreamsplit_2bit",
     "prune_matrix_wanda",

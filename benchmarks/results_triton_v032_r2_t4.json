@@ -1,0 +1,119 @@
+{
+  "gpu": "Tesla T4",
+  "version": "0.3.2",
+  "torch": "2.14.1+cu130",
+  "layer_benchmarks": {
+    "Qwen3B_q_proj (2048x2048)": {
+      "fp16_ms": 0.0505,
+      "pytorch_2bit_ms": 1.0136,
+      "triton_2bit_ms": 0.1591,
+      "triton_2bit_shared_u_ms": 0.0808,
+      "project_u_ms": 0.0382,
+      "kernel_only_ms": {
+        "block_n_32": 0.0672,
+        "block_n_64": 0.0998,
+        "block_n_128": 0.1056,
+        "split_k_2": 0.0981
+      },
+      "default_block_n": 32,
+      "weight_gb_per_s": 17.8,
+      "speedup_vs_pytorch_2bit": 6.37,
+      "speedup_vs_fp16": 0.32
+    },
+    "Qwen3B_k_proj (256x2048)": {
+      "fp16_ms": 0.0226,
+      "pytorch_2bit_ms": 0.4412,
+      "triton_2bit_ms": 0.1475,
+      "triton_2bit_shared_u_ms": 0.0788,
+      "project_u_ms": 0.0388,
+      "kernel_only_ms": {
+        "block_n_32": 0.0539,
+        "block_n_64": 0.0549,
+        "block_n_128": 0.1021,
+        "split_k_2": 0.0984
+      },
+      "default_block_n": 32,
+      "weight_gb_per_s": 2.3,
+      "speedup_vs_pytorch_2bit": 2.99,
+      "speedup_vs_fp16": 0.15
+    },
+    "Qwen3B_mlp_gate (11008x2048)": {
+      "fp16_ms": 0.1805,
+      "pytorch_2bit_ms": 3.6825,
+      "triton_2bit_ms": 0.1536,
+      "triton_2bit_shared_u_ms": 0.0787,
+      "project_u_ms": 0.0527,
+      "kernel_only_ms": {
+        "block_n_32": 0.0589,
+        "block_n_64": 0.0815,
+        "block_n_128": 0.1192,
+        "split_k_2": 0.1261
+      },
+      "default_block_n": 64,
+      "weight_gb_per_s": 98.5,
+      "speedup_vs_pytorch_2bit": 23.97,
+      "speedup_vs_fp16": 1.17
+    },
+    "Qwen3B_mlp_down (2048x11008)": {
+      "fp16_ms": 0.1787,
+      "pytorch_2bit_ms": 3.6555,
+      "triton_2bit_ms": 0.2169,
+      "triton_2bit_shared_u_ms": 0.1873,
+      "project_u_ms": 0.0438,
+      "kernel_only_ms": {
+        "block_n_32": 0.182,
+        "block_n_64": 0.2207,
+        "block_n_128": 0.4136,
+        "split_k_2": 0.1141
+      },
+      "default_block_n": 32,
+      "weight_gb_per_s": 38.3,
+      "speedup_vs_pytorch_2bit": 16.85,
+      "speedup_vs_fp16": 0.82
+    },
+    "Llama3_8B_mlp_gate (14336x4096)": {
+      "fp16_ms": 0.4866,
+      "pytorch_2bit_ms": 9.5352,
+      "triton_2bit_ms": 0.1794,
+      "triton_2bit_shared_u_ms": 0.1812,
+      "project_u_ms": 0.0418,
+      "kernel_only_ms": {
+        "block_n_32": 0.1943,
+        "block_n_64": 0.2393,
+        "block_n_128": 0.2289,
+        "split_k_2": 0.1198
+      },
+      "default_block_n": 64,
+      "weight_gb_per_s": 106.3,
+      "speedup_vs_pytorch_2bit": 53.15,
+      "speedup_vs_fp16": 2.71
+    }
+  },
+  "co_input_groups": {
+    "Qwen3B_qkv": {
+      "fp16_ms": 0.0696,
+      "triton_unshared_u_ms": 0.5649,
+      "triton_shared_u_ms": 0.3282,
+      "speedup_vs_fp16": 0.21
+    },
+    "Qwen3B_gate_up": {
+      "fp16_ms": 0.4043,
+      "triton_unshared_u_ms": 0.3329,
+      "triton_shared_u_ms": 0.2426,
+      "speedup_vs_fp16": 1.67
+    }
+  },
+  "e2e_qwen3b": {
+    "fp16_vram_mb": 6271.0,
+    "fp16_tok_s": 17.54,
+    "packed_2bit_vram_mb": 1601.9,
+    "pytorch_2bit_tok_s": 1.92,
+    "triton_2bit_tok_s": 12.23,
+    "triton_2bit_vram_mb": 1679.5,
+    "triton_vs_pytorch_speedup": 6.37,
+    "triton_vs_fp16_speedup": 0.7,
+    "triton_2bit_compiled_tok_s": 37.93,
+    "fp16_compiled_tok_s": 8.75,
+    "compiled_triton_vs_compiled_fp16": 4.33
+  }
+}

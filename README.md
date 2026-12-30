@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![PyTorch 2.1+](https://img.shields.io/badge/pytorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Release: v0.3.1](https://img.shields.io/badge/release-v0.3.1-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.3.1)
+[![Release: v0.3.2](https://img.shields.io/badge/release-v0.3.2-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.3.2)
 
 **One mathematical core — unconditional `<BOS>` self-excavation — powering continual learning, RL, distillation, weight-space exploration, sub-4-bit quantization (Dense & MoE), structured pruning, and base-model recovery with zero external data.**
 
@@ -26,7 +26,7 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 | `dream.nullspace` | **`DreamNull`** (SFT / GRPO / OPD) | Nullspace gradient hooks + **`NullspaceOptimizerWrapper`** enforcing exact post-step $\Delta W \leftarrow \Delta W(I - UU^\top)$ (zero leakage even under Adam/AdamW weight decay & adaptive scaling) | **Zero** |
 | `dream.walk` | **`DreamWalk`** | **`BatchedDreamWalkContext`** (zero weight mutation, low-rank forward hooks, `<15 MB` overhead, $G$ independent walks in one batch) + **`DreamWalkContext`** (exact bit-for-bit FP16/BF16 snapshot restore) | **Zero** |
 | `dream.quant` | **`DreamQuant-BOS` & `DreamAWQ-BOS`** | Zero-data 3-bit/4-bit simulated GPTQ & AWQ eliminating external calibration overfitting | **Zero** |
-| `dream.split` + `dream.triton_kernel` | **`DreamSplit` & `DreamSplit-MoE`** | Dual-precision **INT8 `<BOS>` Core** + **real `uint8` bit-packed 2-bit Residual** with **Fused Triton 2-Bit Dequant-GEMV Kernel** (`13×–30.5×` faster than PyTorch unpack on large MLP layers; autograd-safe), plus safe `weights_only=True` save/load | **Zero** |
+| `dream.split` + `dream.triton_kernel` | **`DreamSplit` & `DreamSplit-MoE`** | Dual-precision **INT8 `<BOS>` Core** + **real `uint8` bit-packed 2-bit Residual** with **Coalesced Single-Launch Fused Triton 2-Bit + INT8 Core Kernel** (`37.93 tok/s` compiled on Tesla T4 = **`2.16×` faster than FP16 eager**, **`3.73×` less VRAM**, `torch.compile` `fullgraph=True`, autograd-safe, `weights_only=True` save/load) | **Zero** |
 | `dream.wanda` | **`DreamWanda-BOS` & `DreamSplit-Wanda`** | Zero-data 50% unstructured and hardware **2:4 structured pruning** with Exact Core Absorption | **Zero** |
 | `dream.sidefile` | **`DreamSide`** | 1-bit / 2-bit / 3-bit `<BOS>`-OBS delta side files for base-model recovery (`-39%` 1-bit KL) | **Zero** |
 
@@ -37,7 +37,7 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 Pin to a tagged release for reproducibility:
 
 ```bash
-pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.3.1"
+pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.3.2"
 ```
 
 Or for local development:
@@ -142,28 +142,33 @@ with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, 
 | Real Packed `W2G64` WikiText-GPTQ | `867.5 MB` (`6.40×`) | `1,498.9 MB` | `2.17 tok/s` | **Total collapse** (infinite repetition loops on 4/4 prompts) |
 | **Real Packed `W2G64` DreamSplit (INT8 `r=64`)** | **`973.1 MB` (`5.70×`)** | **`1,605.4 MB` (`3.91×`)** | `2.12 tok/s` | **Coherent Python, step-by-step LaTeX math & science** (`+105.6 MB` core overhead) |
 
-#### Fused Triton 2-Bit Dequant-GEMV Kernel (`v0.3.1`, Verified on Dedicated NVIDIA Tesla T4)
+#### Coalesced Fused Triton 2-Bit + INT8 Core Kernel (`v0.3.2`, Verified on NVIDIA Tesla T4)
 
-`RealPacked2BitLinear` automatically dispatches inference decoding (`M <= 16`, `no_grad`) on CUDA GPUs to [triton_kernel.py](src/dream/triton_kernel.py), unpacking 2-bit `uint8` weights directly inside GPU registers without materializing FP16 matrices in VRAM (`rel_diff = 0.00034–0.00038` across 8 shapes including non-multiples of 4).
+`RealPacked2BitLinear` automatically converts packed weights in-place on first CUDA forward to a coalesced `(words, d_out)` layout (zero duplicate VRAM, unchanged `.pt` checkpoint format) and executes **2-bit residual + INT8 `<BOS>` Core (`A_q @ z`) + bias** in a **single Triton kernel launch** (`int32` 16-weight loads, per-group scale/zero loads, shared co-input `z = U^T x` cache across `q/k/v` & `gate/up`, and PyTorch `custom_op` registration for `torch.compile(..., fullgraph=True)`). Verified **86/86 pytest tests passing on real Tesla T4 CUDA** (`torch 2.14.1+cu130`).
 
-**1. End-to-End `Qwen2.5-3B-Instruct` Generation (`128` new tokens, greedy, dedicated Tesla T4 — [results_triton_bench_t4.json](benchmarks/results_triton_bench_t4.json)):**
+**1. End-to-End `Qwen2.5-3B-Instruct` Generation (`128` new tokens, greedy, dedicated Tesla T4 — [results_triton_v032_r2_t4.json](benchmarks/results_triton_v032_r2_t4.json)):**
 
-| Backend (`Qwen2.5-3B-Instruct`) | Total CUDA VRAM | End-to-End Speed | vs Pure-PyTorch 2-Bit | vs FP16 |
+| Backend (`Qwen2.5-3B-Instruct`) | Model Weights VRAM | End-to-End Speed | vs Pure-PyTorch 2-Bit | vs FP16 Eager |
 |---|---:|---:|---:|---:|
-| FP16 Baseline | `6,507.2 MB` | `23.20 tok/s` | — | `1.00×` |
-| Pure-PyTorch 2-Bit (`W2G64` + INT8 Core `r=64`) | `1,873.6 MB` (`3.47×` less) | `2.17 tok/s` | `1.00×` | `0.09×` |
-| **Fused Triton 2-Bit (`v0.3.1`)** | **`1,873.6 MB` (`3.47×` less)** | **`8.15 tok/s`** | **`3.76×` faster** | `0.35×` |
+| FP16 Baseline (Eager cuBLAS) | `6,271.0 MB` | `17.54 tok/s` | — | `1.00×` |
+| FP16 Baseline (`torch.compile` + `StaticCache`, `fullgraph=True`) | `6,271.0 MB` | `8.75 tok/s` | — | `0.50×` |
+| Pure-PyTorch 2-Bit (`W2G64` + INT8 Core `r=64`, Eager) | `1,601.9 MB` (`3.91×` less) | `1.92 tok/s` | `1.00×` | `0.11×` |
+| Fused Triton 2-Bit (`v0.3.2`, Eager) | `1,679.5 MB` (`3.73×` less) | `12.23 tok/s` | `6.37×` | `0.70×` |
+| **Fused Triton 2-Bit (`v0.3.2`, `torch.compile` + `StaticCache`, `fullgraph=True`)** | **`1,679.5 MB` (`3.73×` less)** | **`37.93 tok/s`** | **`19.76×` faster** | **`2.16×` faster** *(and `4.33×` vs FP16 compiled)* |
 
-**2. Single-Layer Decode Latency (`M=1` token, dedicated Tesla T4, `W2G64` + INT8 Core `r=64`):**
+**2. Full-Layer & Co-Input Group Decode Latency (`M=1` token, dedicated Tesla T4, `W2G64` + INT8 Core `r=64`):**
 
-| Single Layer Shape | FP16 cuBLAS | Pure-PyTorch 2-Bit | **Fused Triton 2-Bit (`v0.3.1`)** | vs PyTorch 2-Bit | vs FP16 |
+| Layer / Co-Input Group | FP16 cuBLAS | Pure-PyTorch 2-Bit | **Fused Triton 2-Bit (`v0.3.2`, shared `U`)** | vs PyTorch 2-Bit | vs FP16 |
 |---|---:|---:|---:|---:|---:|
-| `Qwen2.5-3B q_proj` (`2048 × 2048`) | `0.054 ms` | `1.032 ms` | **`0.289 ms`** | **`3.57×`** | `0.19×` |
-| `Qwen2.5-3B mlp.gate_proj` (`11008 × 2048`) | `0.231 ms` | `3.591 ms` | **`0.282 ms`** | **`12.75×`** | `0.82×` |
-| `Qwen2.5-3B mlp.down_proj` (`2048 × 11008`) | `0.179 ms` | `3.580 ms` | **`0.277 ms`** | **`12.91×`** | `0.65×` |
-| `Llama-3-8B mlp.gate_proj` (`14336 × 4096`) | `0.450 ms` | `9.272 ms` | **`0.514 ms`** | **`18.03×`** | `0.88×` |
+| `Qwen2.5-3B k_proj` (`256 × 2048`) | `0.023 ms` | `0.441 ms` | `0.079 ms` | `5.59×` | `0.29×` |
+| `Qwen2.5-3B q_proj` (`2048 × 2048`) | `0.051 ms` | `1.014 ms` | `0.081 ms` | `12.54×` | `0.62×` |
+| `Qwen2.5-3B mlp.gate_proj` (`11008 × 2048`) | `0.181 ms` | `3.683 ms` | **`0.079 ms`** | **`46.79×`** | **`2.29×` faster** |
+| `Qwen2.5-3B mlp.down_proj` (`2048 × 11008`) | `0.179 ms` | `3.656 ms` | `0.187 ms` | `19.52×` | `0.95×` |
+| `Llama-3-8B mlp.gate_proj` (`14336 × 4096`) | `0.487 ms` | `9.535 ms` | **`0.181 ms`** | **`52.62×`** | **`2.69×` faster** |
+| `Qwen2.5-3B gate_proj + up_proj` (shared `U`) | `0.404 ms` | — | **`0.243 ms`** | — | **`1.67×` faster** |
+| `Qwen2.5-3B q/k/v` (shared `U`) | `0.070 ms` | — | `0.328 ms` | — | `0.21×` |
 
-> **Honest note:** On dedicated T4, Triton cuts end-to-end 2-bit decode latency by **`3.76×`** (`2.17 → 8.15 tok/s`) at `3.47×` lower total VRAM (`1.87 GB` vs `6.51 GB`). Remaining gap vs FP16 cuBLAS (`8.15` vs `23.20 tok/s`) comes from small-matrix launch overhead (`q/k/v/o` + Python INT8 core projection across 252 linear calls/token); CUDA graphs and fused core projection are next-step optimizations. Reproduce with `python benchmarks/bench_triton_2bit.py`.
+> **Honest note:** In eager mode, Python/kernel launch overhead on small `q/k/v` projections still limits `Qwen2.5-3B` to `12.23 tok/s` (`0.70×` FP16 eager). Enabling CUDA graphs via `torch.compile(mode="reduce-overhead", fullgraph=True)` + `StaticCache` eliminates launch overhead and unlocks **`37.93 tok/s`** (**`2.16×` faster than FP16 eager `17.54 tok/s`** and **`4.33×` faster than FP16 compiled `8.75 tok/s`**) at **`3.73×` lower model VRAM (`1.68 GB` vs `6.27 GB`)**. Reproduce with `python benchmarks/bench_triton_2bit.py --compile`.
 
 #### Live Side-by-Side 2-Bit Output Contrast (Verbatim Greedy $T=0$, Real `uint8`-Packed `Qwen2.5-3B-Instruct`)
 
@@ -191,7 +196,7 @@ with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, 
 We prefer being transparent about current scope and trade-offs:
 
 1. **Simulated vs. Real-Packed Quantization:** `dream quant` (`dream.quant`) performs *simulated* (fake-quantized FP16/BF16) GPTQ/AWQ for fast perplexity/accuracy benchmarking and does **not** reduce disk/VRAM footprint. Use `dream split` (`pack_model_dreamsplit_2bit` / `save_dreamsplit_2bit` / `load_dreamsplit_2bit`) for **real `uint8` 4×-packed 2-bit** VRAM and file-size reduction (`5.70×` transformer layer reduction).
-2. **2-Bit Inference Backend (`Triton` vs. Pure PyTorch):** On Linux/WSL2/Colab CUDA GPUs with Triton installed, `RealPacked2BitLinear` automatically dispatches inference decoding (`M <= 16` tokens, non-autograd) to our fused Triton 2-bit GEMV kernel (`13×–30.5×` faster than pure-PyTorch unpack on large MLP layers). Standard Windows PyTorch builds do not bundle Triton (use Linux, WSL2, or Colab for Triton acceleration), and batches with `M > 16` active tokens or inputs requiring gradients (`requires_grad=True`, e.g. LoRA training) automatically fall back to the pure-PyTorch path so autograd remains exact.
+2. **2-Bit Inference Backend (`Triton` vs. Pure PyTorch):** On Linux/WSL2/Colab CUDA GPUs with Triton installed, `RealPacked2BitLinear` automatically dispatches inference decoding (`M <= 16` tokens, non-autograd) to our coalesced single-launch fused Triton 2-bit + INT8 core kernel (reaching `37.93 tok/s` compiled / `2.16×` FP16 eager on Tesla T4). Standard Windows PyTorch builds do not bundle Triton (use Linux, WSL2, or Colab for Triton acceleration), and batches with `M > 16` active tokens or inputs requiring gradients (`requires_grad=True`, e.g. LoRA training) automatically fall back to the pure-PyTorch path so autograd remains exact.
 3. **`<BOS>` Prior Tail Languages & Rare Domains:** `<BOS>` self-dreams protect capabilities proportionally to their prevalence in the model's unconditional prior. Low-frequency tail languages (e.g., Thai in a predominantly English/Chinese model such as `Qwen2.5-3B`) may degrade more at aggressive 2-bit compression than English/code/math.
 4. **DreamWalk Concurrency & Noise Scale:** Use `BatchedDreamWalkContext` (forward hooks, zero weight mutation, `<15 MB` overhead) whenever running batched rollouts or avoiding memory duplication. In-place `DreamWalkContext` restores weights bit-identically via snapshot copy (pass `backup_on_cpu=True` to avoid GPU RAM duplication), but is not safe for concurrent multi-request serving. Start with conservative `sigma=0.05–0.15` before pushing to `0.25–0.30`.
 5. **DreamNull Precision & Scope:** `NullspaceOptimizerWrapper` subclasses `torch.optim.Optimizer` (compatible with PyTorch LR schedulers), guards against pure-FP16 AdamW NaN underflow, and warns on pure-BF16 rounding leakage — keep trainable parameters in `torch.float32` (with `torch.amp.autocast` for fast FP16/BF16 forward/backward) for `<1e-6` core leakage. Freeze non-target layers manually if desired. Full GRPO/OPD training loops and paper benchmark reproduction scripts are released in the companion paper Zenodo archives.
@@ -222,7 +227,9 @@ dream-llm/
 │   ├── quickstart_dreamnull_sft.py
 │   └── quickstart_dreamwalk.py
 └── tests/
-    └── test_dream_core.py
+    ├── test_dream_core.py
+    ├── test_triton_fused.py
+    └── compiled_decode_check.py
 ```
 
 ---
