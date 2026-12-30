@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![PyTorch 2.1+](https://img.shields.io/badge/pytorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Release: v0.3.2](https://img.shields.io/badge/release-v0.3.2-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.3.2)
+[![Release: v0.4.0](https://img.shields.io/badge/release-v0.4.0-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.4.0)
 
 **One mathematical core — unconditional `<BOS>` self-excavation — powering continual learning, RL, distillation, weight-space exploration, sub-4-bit quantization (Dense & MoE), structured pruning, and base-model recovery with zero external data.**
 
@@ -26,7 +26,7 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 | `dream.nullspace` | **`DreamNull`** (SFT / GRPO / OPD) | Nullspace gradient hooks + **`NullspaceOptimizerWrapper`** enforcing exact post-step $\Delta W \leftarrow \Delta W(I - UU^\top)$ (zero leakage even under Adam/AdamW weight decay & adaptive scaling) | **Zero** |
 | `dream.walk` | **`DreamWalk`** | **`BatchedDreamWalkContext`** (zero weight mutation, low-rank forward hooks, `<15 MB` overhead, $G$ independent walks in one batch) + **`DreamWalkContext`** (exact bit-for-bit FP16/BF16 snapshot restore) | **Zero** |
 | `dream.quant` | **`DreamQuant-BOS` & `DreamAWQ-BOS`** | Zero-data 3-bit/4-bit simulated GPTQ & AWQ eliminating external calibration overfitting | **Zero** |
-| `dream.split` + `dream.triton_kernel` | **`DreamSplit` & `DreamSplit-MoE`** | Dual-precision **INT8 `<BOS>` Core** + **real `uint8` bit-packed 2-bit Residual** with **Coalesced Single-Launch Fused Triton 2-Bit + INT8 Core Kernel** (`37.93 tok/s` compiled on Tesla T4 = **`2.16×` faster than FP16 eager**, **`3.73×` less VRAM**, `torch.compile` `fullgraph=True`, autograd-safe, `weights_only=True` save/load) | **Zero** |
+| `dream.split` + `dream.moe_split` + `dream.triton_kernel` | **`DreamSplit` & `DreamSplit-MoE`** | Dual-precision **INT8 `<BOS>` Core** + **real `uint8` bit-packed 2-bit Residual** with **Fused Triton 2-Bit + INT8 Core Kernels** for both **Dense** (`Qwen2.5-3B`: `37.93 tok/s` = `2.16×` FP16, `3.73×` less VRAM) and **Shared-Core MoE** (`Granite-3.1-3B-A800M`, 1,280 experts: `45.07 tok/s` = **`2.59×` FP16**, **`3.74×` less VRAM**; `torch.compile` `fullgraph=True`, autograd-safe, `weights_only=True` save/load) | **Zero** |
 | `dream.wanda` | **`DreamWanda-BOS` & `DreamSplit-Wanda`** | Zero-data 50% unstructured and hardware **2:4 structured pruning** with Exact Core Absorption | **Zero** |
 | `dream.sidefile` | **`DreamSide`** | 1-bit / 2-bit / 3-bit `<BOS>`-OBS delta side files for base-model recovery (`-39%` 1-bit KL) | **Zero** |
 
@@ -37,7 +37,7 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 Pin to a tagged release for reproducibility:
 
 ```bash
-pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.3.2"
+pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.4.0"
 ```
 
 Or for local development:
@@ -183,6 +183,38 @@ with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, 
 - **Benchmark metrics (`Qwen2.5-3B-Instruct`, `W2G64`, `2.81` eff. bits/param):** `DreamSplit-INT8` achieves **Code PPL `5.90`** (`3.98×` better than `WikiText-GPTQ 23.51`, `2.28×` better than iso-bitwidth `WikiSplit 13.43`) and **ARC-Easy `61.0%`** (`+14.0 pp` over `WikiSplit 47.0%`). At `W3G128` (`3.55b`), `DreamSplit` reaches **`32.0%` GSM8K** (exceeding FP16 `30.0%`).
 - **MoE (`IBM Granite-3.1-1B-A400M`, `768` Experts, `W3G128`):** `<BOS>` self-dreams increase minimum expert hits **`7.1×`** over WikiText (`121` vs. `17`, `0.00%` starved `<50`), and `DreamSplit-MoE` recovers **`100.0%` of FP16 ARC-Easy (`60.0%`)** while cutting WikiText PPL `-26%` below `WikiText-GPTQ`.
 
+#### Shared-Core MoE 2-Bit Fused Triton Kernel (`v0.4.0`, Verified on NVIDIA Tesla T4)
+
+`include_moe=True` packs all `E` experts of each sparse MoE layer into two real `uint8` bit-packed 2-bit banks (`gate+up` and `down`) that share **one** FP16 `<BOS>` basis `U_shared` per stage (Granite-MoE, Mixtral, Qwen2/3-MoE, OLMoE; `transformers 4.45–5.x`). At decode time, every MoE layer executes only two `z = x @ U_shared` projections and two fused Triton launches regardless of `E` and `top_k`, reading **only the routed experts' weights** (`k` of `E`). Basis and Hessian statistics come from all tokens entering the MoE block, eliminating expert starvation for unrouted experts. Passing `experts_only=True` keeps tiny attention layers in FP16 while packing 100% of MoE expert banks to 2-bit Shared-Core (`3.6×–3.7×` full-model VRAM reduction with clean code generation). Verified **`174/174` pytest tests passing on real Tesla T4 CUDA** (`torch 2.14.1+cu130`).
+
+```python
+from dream import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit
+
+# Pack all MoE experts (keeping tiny attention layers in FP16 for highest quality):
+pack_model_dreamsplit_2bit(
+    model, tok, rank=64, group_size=64, include_moe=True, experts_only=True
+)
+save_dreamsplit_2bit(model, "granite_3b_moe_2bit.pt")
+model = load_dreamsplit_2bit("granite_3b_moe_2bit.pt", device="cuda")
+```
+
+**1. End-to-End Real Bit-Packed MoE Models (`128` new tokens, greedy, dedicated Tesla T4, `experts_only=True`, `rank=64`, `W2G64` — [3B JSON](benchmarks/results_moe_v040_3b_clean_t4.json), [1B JSON](benchmarks/results_moe_v040_1b_clean_t4.json)):**
+
+| Model (`transformers 5.24.1`, T4) | Weights VRAM | Checkpoint Disk | FP16 Eager | PyTorch 2-Bit | Triton Eager | **Triton Compiled (`fullgraph=True`)** | WikiText-2 PPL (16k tok) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`Granite-3.1-3B-A800M`** (`1,280` experts) | `6,607.5 → 1,764.8 MB` (**`3.74×` less**) | `1,877.4 MB` | `17.38 tok/s` | `3.02 tok/s` | `13.93 tok/s` (`0.80×`) | **`45.07 tok/s`** (**`2.59×` FP16**, `14.9×` PyTorch) | `19.099` *(FP16 `7.802`; clean Python `merge_intervals`)* |
+| **`Granite-3.1-1B-A400M`** (`768` experts) | `2,669.7 → 739.7 MB` (**`3.61×` less**) | `840.2 MB` | `24.47 tok/s` | `4.34 tok/s` | `18.10 tok/s` (`0.74×`) | **`69.07 tok/s`** (**`2.82×` FP16**, `15.9×` PyTorch) | `39.871` *(FP16 `9.121`; coherent Python + prose)* |
+
+**2. MoE Layer Microbenchmark (`M=1` token, rotating routed experts every step, basis projection included, dedicated Tesla T4):**
+
+| MoE Expert Bank (`W2G64` + Shared INT8 Core `r=64`) | Bank Size (FP16 → 2-Bit) | `gate_up` Triton vs FP16 | `gate_up` vs PyTorch 2-Bit | Full Expert Stage vs FP16 | Full Stage vs PyTorch 2-Bit |
+|---|---:|---:|---:|---:|---:|
+| `Granite-3B-style` (`E=40`, `k=8`, `2048/512`) | `251.7 → 47.8 MB` (`5.27×`) | **`1.41×–1.52×`** | `28.4×–28.9×` | **`1.15×–1.24×`** | `12.3×–13.9×` |
+| `Qwen-MoE-style` (`E=64`, `k=8`, `2048/1408`) | `1,107.3 → 194.0 MB` (`5.71×`) | **`3.25×–3.46×`** | `67.7×–68.1×` | **`1.71×–1.78×`** | `24.4×–24.6×` |
+| `Large-MoE` (`E=128`, `k=8`, `4096/1536`) | `4,831.8 → 816.3 MB` (`5.92×`) | **`3.05×–3.93×`** | `66.9×–68.6×` | **`1.75×–2.83×`** | `33.9×–53.5×` |
+
+Reproduce both microbenchmarks and end-to-end Granite-MoE measurements with `python benchmarks/bench_moe_2bit.py --compile --experts-only`.
+
 ### 3. `DreamWalk` Zero-Drift Weight-Space Exploration
 
 - **Stability (`DeepSeek-R1-Distill-Qwen-1.5B`, matched norm $\sigma=0.08$):** Cuts validation $\Delta$PPL by **`45×`** (`+0.005` vs. `+0.237` for isotropic PSN) and KL drift by **`40%`** (`0.0385` vs. `0.0639`), while principal-subspace noise diverges to `5.5 × 10^6` PPL at $\sigma=0.06$.
@@ -200,7 +232,7 @@ We prefer being transparent about current scope and trade-offs:
 3. **`<BOS>` Prior Tail Languages & Rare Domains:** `<BOS>` self-dreams protect capabilities proportionally to their prevalence in the model's unconditional prior. Low-frequency tail languages (e.g., Thai in a predominantly English/Chinese model such as `Qwen2.5-3B`) may degrade more at aggressive 2-bit compression than English/code/math.
 4. **DreamWalk Concurrency & Noise Scale:** Use `BatchedDreamWalkContext` (forward hooks, zero weight mutation, `<15 MB` overhead) whenever running batched rollouts or avoiding memory duplication. In-place `DreamWalkContext` restores weights bit-identically via snapshot copy (pass `backup_on_cpu=True` to avoid GPU RAM duplication), but is not safe for concurrent multi-request serving. Start with conservative `sigma=0.05–0.15` before pushing to `0.25–0.30`.
 5. **DreamNull Precision & Scope:** `NullspaceOptimizerWrapper` subclasses `torch.optim.Optimizer` (compatible with PyTorch LR schedulers), guards against pure-FP16 AdamW NaN underflow, and warns on pure-BF16 rounding leakage — keep trainable parameters in `torch.float32` (with `torch.amp.autocast` for fast FP16/BF16 forward/backward) for `<1e-6` core leakage. Freeze non-target layers manually if desired. Full GRPO/OPD training loops and paper benchmark reproduction scripts are released in the companion paper Zenodo archives.
-6. **Architecture, MoE & Checkpoint Safety:** `pack_model_dreamsplit_2bit()` and `quantize_model_dream()` raise a clear `RuntimeError` if 0 `nn.Linear` layers are found (e.g., legacy `GPT-2` `Conv1D`) and warn if unrouted/3D MoE experts are skipped. `dreamsplit_quantize_moe_experts()` performs simulated dual-precision MoE quantization (real uint8 MoE packing is roadmap). Checkpoints saved via `save_dreamsplit_2bit()` reload via `torch.load(..., weights_only=True)` and preserve non-packed parameter dtypes (FP16/BF16) without FP32 VRAM bloat.
+6. **Architecture, MoE & Checkpoint Safety:** `pack_model_dreamsplit_2bit()` and `quantize_model_dream()` raise a clear `RuntimeError` if 0 `nn.Linear` layers are found (e.g., legacy `GPT-2` `Conv1D`) and warn if unrouted/3D MoE experts are skipped. `pack_model_dreamsplit_2bit(..., include_moe=True)` bit-packs the experts of sparse MoE blocks (Granite-MoE, Mixtral, Qwen2/3-MoE, OLMoE; transformers 4.45 through 5.x) and leaves unrecognized MoE layouts untouched with a warning; `dreamsplit_quantize_moe_experts()` remains available for simulated MoE quantization. MoE checkpoints must be reloaded with a transformers version that uses the same MoE block layout. Checkpoints saved via `save_dreamsplit_2bit()` reload via `torch.load(..., weights_only=True)` and preserve non-packed parameter dtypes (FP16/BF16) without FP32 VRAM bloat.
 
 ---
 
@@ -218,7 +250,8 @@ dream-llm/
 │   ├── walk.py           # BatchedDreamWalkContext (zero-mutation hooks) & DreamWalkContext
 │   ├── quant.py          # DreamQuant-BOS (GPTQ) & DreamAWQ-BOS (AWQ)
 │   ├── split.py          # DreamSplit, DreamSplit-MoE, real uint8 2-bit pack/save/load
-│   ├── triton_kernel.py  # Fused Triton 2-bit dequant-GEMV kernel (auto CUDA dispatch)
+│   ├── moe_split.py      # Shared-core MoE: packed 2-bit expert banks & HuggingFace MoE block adapters
+│   ├── triton_kernel.py  # Fused Triton 2-bit dequant-GEMV kernels, dense & MoE (auto CUDA dispatch)
 │   ├── wanda.py          # DreamWanda-BOS & DreamSplit-Wanda (50% & 2:4 pruning)
 │   ├── sidefile.py       # DreamSide 1/2/3-bit base-recovery delta side files
 │   └── cli.py            # `dream` CLI entrypoint
@@ -226,11 +259,29 @@ dream-llm/
 │   ├── quickstart_dreamsplit_2bit.py
 │   ├── quickstart_dreamnull_sft.py
 │   └── quickstart_dreamwalk.py
+├── benchmarks/
+│   ├── bench_triton_2bit.py
+│   └── bench_moe_2bit.py
 └── tests/
     ├── test_dream_core.py
     ├── test_triton_fused.py
-    └── compiled_decode_check.py
+    ├── test_moe_triton.py
+    ├── compiled_decode_check.py
+    └── moe_decode_check.py
 ```
+
+---
+
+## Companion Papers (Zenodo Preprints)
+
+| # | Paper | Zenodo DOI |
+|---|---|---|
+| 1 | **DreamNull:** Zero-Data Continual Learning via Unconditional `<BOS>` Nullspace Projection | [`10.5281/zenodo.25718335`](https://doi.org/10.5281/zenodo.25718335) |
+| 2 | **DreamNull-GRPO:** Zero-Data Nullspace-Protected Reasoning RL | [`10.5281/zenodo.25805254`](https://doi.org/10.5281/zenodo.25805254) |
+| 3 | **DreamNull-OPD:** Zero-Data Nullspace-Protected On-Policy Distillation | [`10.5281/zenodo.25805596`](https://doi.org/10.5281/zenodo.25805596) |
+| 5 | **DreamQuant-BOS:** Zero-Data Post-Training Quantization via Unconditional `<BOS>` Self-Excavation | [`10.5281/zenodo.25805968`](https://doi.org/10.5281/zenodo.25805968) |
+
+*(Companion preprints for **DreamWalk**, **DreamSplit**, and **DreamPrune / DreamSide** are being archived sequentially.)*
 
 ---
 

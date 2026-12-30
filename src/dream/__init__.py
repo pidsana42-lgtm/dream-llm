@@ -1,6 +1,6 @@
 """dream — Unified Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs."""
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 
 from dream.bos import (
     collect_layer_hessians,
@@ -10,6 +10,7 @@ from dream.bos import (
     resolve_bos_token_id,
     sample_bos_dreams,
 )
+from dream.moe_split import RealPacked2BitSharedCoreMoE, SharedCoreMoEBlock, SharedCoreMoEExperts
 from dream.nullspace import (
     NullspaceOptimizerWrapper,
     NullspaceProjector,
@@ -20,14 +21,17 @@ from dream.sidefile import compress_delta_sidefile
 from dream.split import (
     RealPacked2BitLinear,
     SharedInt8Basis,
+    compress_dreamsplit,
     dreamsplit_quantize_matrix,
     dreamsplit_quantize_moe_experts,
     load_dreamsplit_2bit,
+    load_packed_2bit,
     pack_model_dreamsplit_2bit,
     prepare_for_triton,
     save_dreamsplit_2bit,
+    save_packed_2bit,
 )
-from dream.triton_kernel import TRITON_AVAILABLE, triton_2bit_linear
+from dream.triton_kernel import TRITON_AVAILABLE, triton_2bit_linear, triton_moe_2bit_shared_core_forward
 from dream.walk import BatchedDreamWalkContext, DreamWalkContext, apply_dreamwalk_noise
 from dream.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
 
@@ -44,6 +48,7 @@ __all__ = [
     "attach_nullspace_gradient_hooks",
     "TRITON_AVAILABLE",
     "triton_2bit_linear",
+    "triton_moe_2bit_shared_core_forward",
     "BatchedDreamWalkContext",
     "DreamWalkContext",
     "apply_dreamwalk_noise",
@@ -52,12 +57,18 @@ __all__ = [
     "quantize_model_dream",
     "SharedInt8Basis",
     "RealPacked2BitLinear",
+    "RealPacked2BitSharedCoreMoE",
+    "SharedCoreMoEExperts",
+    "SharedCoreMoEBlock",
     "dreamsplit_quantize_matrix",
     "dreamsplit_quantize_moe_experts",
     "pack_model_dreamsplit_2bit",
+    "compress_dreamsplit",
     "prepare_for_triton",
     "save_dreamsplit_2bit",
     "load_dreamsplit_2bit",
+    "save_packed_2bit",
+    "load_packed_2bit",
     "prune_matrix_wanda",
     "dreamsplit_prune_matrix",
     "compress_delta_sidefile",

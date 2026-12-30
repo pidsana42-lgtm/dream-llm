@@ -33,6 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     p_s.add_argument("--rank", type=int, default=64)
     p_s.add_argument("--group-size", type=int, default=64)
     p_s.add_argument("--n-dreams", type=int, default=64)
+    p_s.add_argument("--include-moe", action="store_true", help="Also bit-pack the experts of sparse MoE blocks")
     p_s.add_argument("--save", default=None, help="Optional path (.pt) to save loadable DreamSplit checkpoint")
 
     args = parser.parse_args(argv)
@@ -56,7 +57,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Saved quantized checkpoint to {args.save}")
     elif args.cmd == "split":
         pack_model_dreamsplit_2bit(
-            model, tok, rank=args.rank, group_size=args.group_size, n_dreams=args.n_dreams
+            model, tok, rank=args.rank, group_size=args.group_size, n_dreams=args.n_dreams,
+            include_moe=args.include_moe,
         )
         print(f"Packed {args.model} into real 2-bit uint8 + INT8 <BOS> Core (r={args.rank}).")
         if args.save:

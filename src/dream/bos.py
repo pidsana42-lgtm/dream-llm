@@ -168,8 +168,22 @@ def extract_bos_subspace(
     min_floor: float = 1e-4,
 ) -> SubspaceDecomposition:
     """Extract top-r orthonormal <BOS> core basis U and ridge-floored deflated Hessian."""
-    H_sym = 0.5 * (H.float() + H.float().T)
-    evals, evecs = torch.linalg.eigh(H_sym)
+    H_f = torch.nan_to_num(H.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    H_sym = 0.5 * (H_f + H_f.T)
+    scale = float(H_sym.abs().max().item())
+    if scale > 0.0:
+        H_norm = H_sym / scale
+    else:
+        H_norm = H_sym
+    try:
+        evals_n, evecs = torch.linalg.eigh(H_norm)
+    except RuntimeError:
+        # cuSOLVER syevd can fail to converge on rank-deficient or near-degenerate
+        # FP32 matrices (e.g., Granite MoE SwiGLU Hessians); LAPACK FP64 on CPU is exact.
+        evals_n64, evecs64 = torch.linalg.eigh(H_norm.cpu().double())
+        evals_n = evals_n64.to(device=H_sym.device, dtype=torch.float32)
+        evecs = evecs64.to(device=H_sym.device, dtype=torch.float32)
+    evals = evals_n * (scale if scale > 0.0 else 1.0)
     d_in = evecs.shape[1]
     r_use = max(1, min(rank, d_in - 1))
     U = evecs[:, -r_use:].contiguous()

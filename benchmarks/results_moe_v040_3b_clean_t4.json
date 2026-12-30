@@ -1,0 +1,140 @@
+{
+  "gpu": "Tesla T4",
+  "version": "0.4.0",
+  "torch": "2.14.1+cu130",
+  "moe_microbench": {
+    "Granite-3B-style (E=40, 2048/512)": {
+      "fp16_mb": 251.7,
+      "packed_2bit_mb": 47.8,
+      "compression": 5.27,
+      "gate_up": {
+        "fp16_loop_ms": 0.1958,
+        "fp16_batched_ms": 0.4186,
+        "pytorch_2bit_ms": 3.7296,
+        "triton_2bit_ms": 0.1292,
+        "speedup_vs_pytorch_2bit": 28.86,
+        "speedup_vs_fp16": 1.52,
+        "effective_gb_per_s": 46.8
+      },
+      "experts": {
+        "fp16_loop_ms": 0.9434,
+        "fp16_batched_ms": 0.6546,
+        "pytorch_2bit_ms": 6.9853,
+        "triton_2bit_ms": 0.5668,
+        "speedup_vs_pytorch_2bit": 12.32,
+        "speedup_vs_fp16": 1.15,
+        "effective_gb_per_s": 17.3
+      },
+      "gate_up_kernel_only_ms": {
+        "block_n_32": 0.0529,
+        "block_n_64": 0.0555,
+        "block_n_128": 0.0908
+      }
+    },
+    "Granite-3.1-3B-A800M (E=40, 1536/512)": {
+      "fp16_mb": 188.7,
+      "packed_2bit_mb": 36.5,
+      "compression": 5.17,
+      "gate_up": {
+        "fp16_loop_ms": 0.1675,
+        "fp16_batched_ms": 0.3209,
+        "pytorch_2bit_ms": 3.5014,
+        "triton_2bit_ms": 0.1327,
+        "speedup_vs_pytorch_2bit": 26.39,
+        "speedup_vs_fp16": 1.26,
+        "effective_gb_per_s": 35.2
+      },
+      "experts": {
+        "fp16_loop_ms": 0.9325,
+        "fp16_batched_ms": 0.5078,
+        "pytorch_2bit_ms": 7.3249,
+        "triton_2bit_ms": 0.5441,
+        "speedup_vs_pytorch_2bit": 13.46,
+        "speedup_vs_fp16": 0.93,
+        "effective_gb_per_s": 13.8
+      },
+      "gate_up_kernel_only_ms": {
+        "block_n_32": 0.0571,
+        "block_n_64": 0.0539,
+        "block_n_128": 0.0693
+      }
+    },
+    "Qwen-MoE-style (E=64, 2048/1408)": {
+      "fp16_mb": 1107.3,
+      "packed_2bit_mb": 194.0,
+      "compression": 5.71,
+      "gate_up": {
+        "fp16_loop_ms": 0.4194,
+        "fp16_batched_ms": 1.1479,
+        "pytorch_2bit_ms": 8.7432,
+        "triton_2bit_ms": 0.1292,
+        "speedup_vs_pytorch_2bit": 67.68,
+        "speedup_vs_fp16": 3.25,
+        "effective_gb_per_s": 125.2
+      },
+      "experts": {
+        "fp16_loop_ms": 0.9214,
+        "fp16_batched_ms": 1.7591,
+        "pytorch_2bit_ms": 13.2603,
+        "triton_2bit_ms": 0.5398,
+        "speedup_vs_pytorch_2bit": 24.56,
+        "speedup_vs_fp16": 1.71,
+        "effective_gb_per_s": 45.6
+      },
+      "gate_up_kernel_only_ms": {
+        "block_n_32": 0.1103,
+        "block_n_64": 0.1344,
+        "block_n_128": 0.1865
+      }
+    },
+    "Large-MoE (E=128, 4096/1536)": {
+      "fp16_mb": 4831.8,
+      "packed_2bit_mb": 816.3,
+      "compression": 5.92,
+      "gate_up": {
+        "fp16_loop_ms": 0.8271,
+        "fp16_batched_ms": 2.4544,
+        "pytorch_2bit_ms": 18.5853,
+        "triton_2bit_ms": 0.271,
+        "speedup_vs_pytorch_2bit": 68.57,
+        "speedup_vs_fp16": 3.05,
+        "effective_gb_per_s": 124.0
+      },
+      "experts": {
+        "fp16_loop_ms": 1.4413,
+        "fp16_batched_ms": 3.736,
+        "pytorch_2bit_ms": 27.9243,
+        "triton_2bit_ms": 0.8236,
+        "speedup_vs_pytorch_2bit": 33.91,
+        "speedup_vs_fp16": 1.75,
+        "effective_gb_per_s": 62.8
+      },
+      "gate_up_kernel_only_ms": {
+        "block_n_32": 0.2944,
+        "block_n_64": 0.3356,
+        "block_n_128": 0.324
+      }
+    }
+  },
+  "e2e": {
+    "model": "ibm-granite/granite-3.1-3b-a800m-instruct",
+    "transformers": "5.24.1",
+    "ppl_tokens": 16384,
+    "rank": 64,
+    "fp16_vram_mb": 6607.5,
+    "fp16_tok_s": 17.38,
+    "fp16_ppl": 7.802,
+    "fp16_sample": "Here's a clean Python function `merge_intervals(intervals)` that merges overlapping intervals:\n\n```python\ndef merge_intervals(intervals):\n    if not intervals:\n        return []\n\n    # Sort intervals based on their start times\n    intervals.sort(key=lambda x: x[0])\n\n    merged = [intervals[0]]\n\n    for current in intervals[1:]:\n        last = merged[-1]\n\n        # Check if the current interval overlaps with the last merged interval\n        if current[0] <= last[1]:\n            # Merge the intervals by updating the end time of the last merged interval\n            last",
+    "compress_s": 194.2,
+    "triton_2bit_tok_s": 13.93,
+    "triton_2bit_vram_mb": 1764.8,
+    "triton_2bit_ppl": 19.099,
+    "triton_2bit_sample": "Here's a clean Python function `merge_intervals(intervals)` that merges overlapping intervals:\n\n```python\ndef merge_intervals(intervals):\n    \"\"\"\n    Merges overlapping intervals.\n\n    Args:\n    intervals (list): A list of intervals where each interval is a tuple of two integers (start, end).\n\n    Returns:\n    list: A list of merged intervals where each interval is a tuple of two integers (start, end).\n    \"\"\"\n    merged_intervals = []\n\n    # Sort intervals by their start value\n    intervals.sort(key= lambda x: x[0])\n\n    # Merge overlapping intervals\n    for i",
+    "checkpoint_mb": 1877.4,
+    "triton_2bit_compiled_tok_s": 45.07,
+    "pytorch_2bit_tok_s": 3.02,
+    "vram_reduction": 3.74,
+    "eager_vs_fp16_eager": 0.8,
+    "compiled_vs_fp16_eager": 2.59
+  }
+}

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dream-llm"
-version = "0.3.2"
+version = "0.4.0"
 description = "Unified Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs: DreamNull, DreamWalk, DreamQuant-BOS, DreamAWQ-BOS, DreamSplit (Dense & MoE), DreamWanda-BOS, and DreamSide."
 readme = "README.md"
 license = {text = "MIT"}

@@ -9,7 +9,8 @@ Includes:
   - `RealPacked2BitLinear` & `SharedInt8Basis`: true uint8 2-bit packing (4 weights/byte)
   - `pack_model_dreamsplit_2bit`: in-place compression of HuggingFace CausalLMs
   - `save_dreamsplit_2bit` & `load_dreamsplit_2bit`: complete save/reload roundtrip for packed checkpoints
-  - `dreamsplit_quantize_moe_experts`: shared-<BOS>-core quantization across all E MoE experts
+  - `dreamsplit_quantize_moe_experts`: shared-<BOS>-core quantization across all E MoE experts (simulated)
+  - `include_moe=True`: real bit-packing of sparse MoE experts, see `dream.moe_split`
 """
 from __future__ import annotations
 
@@ -438,8 +439,13 @@ def _gptq_2bit_packable(W_in: torch.Tensor, H_in: torch.Tensor, group_size: int 
     d_out, d_in = W.shape
     maxq = 3
     diag = torch.arange(d_in, device=W.device)
-    dead = H[diag, diag] <= 0
-    if dead.any():
+    dead = (~torch.isfinite(H[diag, diag])) | (H[diag, diag] <= 0)
+    if dead.all():
+        # Degenerate Hessian (e.g. non-finite or zero-activation layer): fall back to identity instead of zeroing W
+        H = torch.eye(d_in, device=W.device, dtype=torch.float32)
+        dead = torch.zeros(d_in, dtype=torch.bool, device=W.device)
+    elif dead.any():
+        H = torch.nan_to_num(H, nan=0.0, posinf=0.0, neginf=0.0)
         H[dead, dead] = 1.0
         W[:, dead] = 0.0
     orig_diag = H[diag, diag].clone()
@@ -511,8 +517,18 @@ def pack_model_dreamsplit_2bit(
     batch_size: int = 8,
     min_dim: int = 64,
     seed: int | None = 42,
+    include_moe: bool = False,
+    experts_only: bool = False,
 ) -> nn.Module:
-    """Compress a HuggingFace CausalLM in-place into REAL bit-packed 2-bit + shared INT8 <BOS> Core."""
+    """Compress a HuggingFace CausalLM in-place into REAL bit-packed 2-bit + shared INT8 <BOS> Core.
+
+    With `include_moe=True`, the experts of sparse MoE blocks are packed as well, into banks that share one
+    layer-wide basis (`dream.moe_split`). Their routers stay in floating point.
+    """
+    from dream.moe_split import ExpertHessians, SharedCoreMoEBlock, find_moe_experts, pack_experts
+
+    if include_moe and group_size % 16:
+        raise ValueError(f"include_moe=True needs a group_size that is a multiple of 16, got {group_size}.")
     device = next(model.parameters()).device
     dream_seqs = sample_bos_dreams(
         model, tokenizer, n_seqs=n_dreams, seq_len=seq_len, batch_size=min(16, n_dreams), seed=seed
@@ -567,18 +583,39 @@ def pack_model_dreamsplit_2bit(
     has_3d_experts = False
 
     for layer in layers:
-        if any(p.ndim == 3 for p in layer.parameters()):
+        moe_experts = find_moe_experts(layer) if include_moe else {}
+        routers = {id(m.router_linear) for m in layer.modules() if isinstance(m, SharedCoreMoEBlock)}
+        # Also protect native 5.x MoE router/gate linears (critical when num_experts >= min_dim, e.g. E=64/128)
+        for mod_name, mod in layer.named_modules():
+            if isinstance(mod, nn.Linear) and any(
+                k in mod_name.lower() for k in ("router", "moe.gate", "block_sparse_moe.gate", "mlp.gate")
+            ):
+                if not mod_name.endswith("gate_proj"):
+                    routers.add(id(mod))
+        moe_params = {id(p) for m in moe_experts.values() for p in m.parameters()}
+        if any(p.ndim == 3 and id(p) not in moe_params for p in layer.parameters()):
             has_3d_experts = True
-        targets = [(n, m) for n, m in layer.named_modules() if isinstance(m, nn.Linear) and min(m.in_features, m.out_features) >= min_dim]
-        if not targets:
+        targets = (
+            []
+            if (include_moe and experts_only)
+            else [
+                (n, m)
+                for n, m in layer.named_modules()
+                if isinstance(m, nn.Linear) and min(m.in_features, m.out_features) >= min_dim and id(m) not in routers
+            ]
+        )
+        if not targets and not moe_experts:
             continue
         name_to_mod = dict(targets)
-        h0, a0, kw0 = captured[0]
-        g_rep, g_to_p = discover_co_input_groups(
-            layer, targets, lambda: layer(h0.to(device), *to_dev(a0, device), **to_dev(kw0, device))
-        )
-        seen_names = {pn for pnames in g_to_p.values() for pn in pnames}
-        skipped_unrouted += len(targets) - len(seen_names)
+        if targets:
+            h0, a0, kw0 = captured[0]
+            g_rep, g_to_p = discover_co_input_groups(
+                layer, targets, lambda: layer(h0.to(device), *to_dev(a0, device), **to_dev(kw0, device))
+            )
+            seen_names = {pn for pnames in g_to_p.values() for pn in pnames}
+            skipped_unrouted += len(targets) - len(seen_names)
+        else:
+            g_rep, g_to_p = {}, {}
 
         H_acc, cnts = {}, {}
         hs = []
@@ -593,10 +630,20 @@ def pack_model_dreamsplit_2bit(
                     cnts[g] = cnts.get(g, 0) + x.shape[0]
                 return hook
             hs.append(name_to_mod[rn].register_forward_hook(make_h(gid)))
+        moe_hessians = {path: ExpertHessians(m) for path, m in moe_experts.items()}
+        hs.extend(h.handle for h in moe_hessians.values())
         for hc, ac, kwc in captured:
             layer(hc.to(device), *to_dev(ac, device), **to_dev(kwc, device))
         for h in hs:
             h.remove()
+
+        for path in list(moe_experts):
+            hessians = moe_hessians.pop(path)
+            if not hessians.H:
+                skipped_unrouted += 1
+                continue
+            _set_submodule(layer, path, pack_experts(moe_experts.pop(path), hessians, rank, group_size).to(device))
+            packed_count += 1
 
         for gid, pnames in g_to_p.items():
             if gid not in H_acc:
@@ -625,6 +672,8 @@ def pack_model_dreamsplit_2bit(
         for hc, ac, kwc in captured:
             out = layer(hc.to(device), *to_dev(ac, device), **to_dev(kwc, device))
             h_next = out[0] if isinstance(out, tuple) else out
+            if not torch.isfinite(h_next).all():
+                h_next = torch.nan_to_num(h_next, nan=0.0, posinf=65000.0, neginf=-65000.0)
             new_cap.append((h_next.detach().cpu(), ac, kwc))
         captured = new_cap
         if torch.cuda.is_available():
@@ -638,13 +687,20 @@ def pack_model_dreamsplit_2bit(
     if skipped_unrouted > 0 or has_3d_experts:
         warnings.warn(
             f"pack_model_dreamsplit_2bit skipped {skipped_unrouted} unrouted projection(s) "
-            f"(3D MoE expert tensors present={has_3d_experts}). Automatic bit-packing of sparse MoE "
-            "experts is not yet supported; use `dreamsplit_quantize_moe_experts()` for simulated MoE quantization.",
+            f"(3D MoE expert tensors present={has_3d_experts}). "
+            + (
+                "Their block layout is not supported by `include_moe=True`."
+                if include_moe
+                else "Pass `include_moe=True` to bit-pack the experts of sparse MoE blocks."
+            ),
             UserWarning,
             stacklevel=2,
         )
 
     return model
+
+
+compress_dreamsplit = pack_model_dreamsplit_2bit
 
 
 _DTYPE_MAP = {
@@ -658,6 +714,8 @@ def save_dreamsplit_2bit(
     model: nn.Module, path: str | Path, model_id: str | None = None
 ) -> None:
     """Save a packed DreamSplit 2-bit model with layout metadata so `load_dreamsplit_2bit` can reconstruct it safely."""
+    from dream.moe_split import moe_checkpoint_meta
+
     basis_id_map: dict[int, str] = {}
     bases_meta: dict[str, list[int]] = {}
     packed_meta: dict[str, dict] = {}
@@ -700,14 +758,18 @@ def save_dreamsplit_2bit(
         break
 
     inferred_id = model_id or getattr(getattr(model, "config", None), "_name_or_path", None)
+    moe_meta = moe_checkpoint_meta(model)
     payload = {
-        "format": "dreamsplit_2bit_v1",
+        # Dense checkpoints keep the v1 format, so older releases still read them
+        "format": "dreamsplit_2bit_v2" if moe_meta else "dreamsplit_2bit_v1",
         "model_id": inferred_id,
         "non_packed_dtype": non_packed_dtype,
         "bases_meta": bases_meta,
         "packed_meta": packed_meta,
         "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
     }
+    if moe_meta:
+        payload["moe_meta"] = moe_meta
     torch.save(payload, str(path))
 
 
@@ -733,7 +795,7 @@ def load_dreamsplit_2bit(
 
     # Always use weights_only=True so loading a .pt checkpoint can never execute arbitrary pickle code!
     payload = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
-    if payload.get("format") != "dreamsplit_2bit_v1":
+    if payload.get("format") not in ("dreamsplit_2bit_v1", "dreamsplit_2bit_v2"):
         raise ValueError(f"Unrecognized DreamSplit checkpoint format: {payload.get('format')!r}")
 
     saved_dtype = _DTYPE_MAP.get(payload.get("non_packed_dtype", ""), None)
@@ -756,6 +818,13 @@ def load_dreamsplit_2bit(
             if p.is_floating_point():
                 p.data = p.data.to(saved_dtype)
 
+    if payload.get("moe_meta"):
+        from dream.moe_split import install_packed_experts
+
+        # Before the dense projections: a replaced block hands its shared expert over to its successor
+        for mod_path, meta in payload["moe_meta"].items():
+            install_packed_experts(model, mod_path, meta)
+
     bases = {bid: SharedInt8Basis(shape=tuple(sh)) for bid, sh in payload["bases_meta"].items()}
     for mod_path, meta in payload["packed_meta"].items():
         sb = bases[meta["basis_id"]] if meta["basis_id"] is not None else None
@@ -771,3 +840,7 @@ def load_dreamsplit_2bit(
 
     model.load_state_dict(payload["state_dict"], strict=True)
     return model.to(device).eval()
+
+
+save_packed_2bit = save_dreamsplit_2bit
+load_packed_2bit = load_dreamsplit_2bit
