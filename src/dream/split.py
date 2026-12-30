@@ -5,15 +5,21 @@ Splits each weight matrix W into:
 with Exact Core Absorption A* = (W - R_hat) U (Proposition 1: exact zero error on span(U) in FP
 before INT8 rounding) and shared core basis U across co-input projections & all MoE experts.
 
-Includes REAL bit-packed `uint8` 2-bit storage (`RealPacked2BitLinear`, 4 weights per byte).
+Includes:
+  - `RealPacked2BitLinear` & `SharedInt8Basis`: true uint8 2-bit packing (4 weights/byte)
+  - `pack_model_dreamsplit_2bit`: in-place compression of HuggingFace CausalLMs
+  - `save_dreamsplit_2bit` & `load_dreamsplit_2bit`: complete save/reload roundtrip for packed checkpoints
+  - `dreamsplit_quantize_moe_experts`: shared-<BOS>-core quantization across all E MoE experts
 """
 from __future__ import annotations
+
+from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dream.bos import extract_bos_subspace, sample_bos_dreams
+from dream.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers, sample_bos_dreams
 from dream.quant import fit_group_qparams_mse, gptq_apply_hinv, prepare_hinv
 
 
@@ -26,12 +32,19 @@ def quant_int8_per_col(M: torch.Tensor) -> torch.Tensor:
 class SharedInt8Basis(nn.Module):
     """Shared INT8 <BOS> core basis U (d_in x r) referenced across co-input projections or MoE experts."""
 
-    def __init__(self, U_fp: torch.Tensor):
+    def __init__(self, U_fp: torch.Tensor | None = None, shape: tuple[int, int] | None = None):
         super().__init__()
-        s = U_fp.abs().amax(dim=0, keepdim=True).clamp(min=1e-8) / 127.0
-        q = torch.round(U_fp / s).clamp(-127, 127).to(torch.int8).contiguous()
-        self.register_buffer("U_q", q)
-        self.register_buffer("U_s", s.squeeze(0).to(torch.float16).contiguous())
+        if U_fp is not None:
+            s = U_fp.abs().amax(dim=0, keepdim=True).clamp(min=1e-8) / 127.0
+            q = torch.round(U_fp / s).clamp(-127, 127).to(torch.int8).contiguous()
+            self.register_buffer("U_q", q)
+            self.register_buffer("U_s", s.squeeze(0).to(torch.float16).contiguous())
+        elif shape is not None:
+            d_in, r = shape
+            self.register_buffer("U_q", torch.zeros((d_in, r), dtype=torch.int8))
+            self.register_buffer("U_s", torch.ones((r,), dtype=torch.float16))
+        else:
+            raise ValueError("Provide either `U_fp` or `shape=(d_in, r)`.")
 
     def project_x(self, x: torch.Tensor) -> torch.Tensor:
         u_fp = self.U_q.to(x.dtype) * self.U_s.to(x.dtype)
@@ -39,40 +52,56 @@ class SharedInt8Basis(nn.Module):
 
 
 class RealPacked2BitLinear(nn.Module):
-    """True bit-packed 2-bit linear layer (4 weights/byte uint8) + shared INT8 <BOS> Core A @ U^T."""
+    """True bit-packed 2-bit linear layer (4 weights/byte uint8) + shared INT8 <BOS> Core A @ U^T.
+
+    Note: The default forward pass unpacks `qweight` in pure PyTorch (optimizing VRAM `~5.7x`
+    smaller transformer layers; for high-throughput decoding, swap in a fused Triton/CUDA kernel).
+    """
 
     def __init__(
         self,
         d_out: int,
         d_in: int,
-        scales: torch.Tensor,
-        zeros: torch.Tensor,
-        q_codes: torch.Tensor,
+        scales: torch.Tensor | None = None,
+        zeros: torch.Tensor | None = None,
+        q_codes: torch.Tensor | None = None,
         bias: torch.Tensor | None = None,
         A_fp: torch.Tensor | None = None,
         shared_basis: SharedInt8Basis | None = None,
         group_size: int = 64,
+        has_bias: bool = False,
+        rank: int = 0,
     ):
         super().__init__()
-        self.d_out = d_out
-        self.d_in = d_in
-        self.group_size = group_size
+        self.d_out = int(d_out)
+        self.d_in = int(d_in)
+        self.group_size = int(group_size)
+        n_groups = (self.d_in + self.group_size - 1) // self.group_size
+        packed_cols = (self.d_in + 3) // 4
 
-        q_u8 = q_codes.to(torch.uint8)
-        pad4 = (4 - (q_u8.shape[1] % 4)) % 4
-        if pad4 > 0:
-            q_u8 = F.pad(q_u8, (0, pad4))
-        packed = (
-            q_u8[:, 0::4]
-            | (q_u8[:, 1::4] << 2)
-            | (q_u8[:, 2::4] << 4)
-            | (q_u8[:, 3::4] << 6)
-        ).contiguous()
-        self.register_buffer("qweight", packed)
-        self.register_buffer("scales", scales.to(torch.float16).contiguous())
-        self.register_buffer("zeros", zeros.to(torch.float16).contiguous())
+        if q_codes is not None and scales is not None and zeros is not None:
+            q_u8 = q_codes.to(torch.uint8)
+            pad4 = (4 - (q_u8.shape[1] % 4)) % 4
+            if pad4 > 0:
+                q_u8 = F.pad(q_u8, (0, pad4))
+            packed = (
+                q_u8[:, 0::4]
+                | (q_u8[:, 1::4] << 2)
+                | (q_u8[:, 2::4] << 4)
+                | (q_u8[:, 3::4] << 6)
+            ).contiguous()
+            self.register_buffer("qweight", packed)
+            self.register_buffer("scales", scales.to(torch.float16).contiguous())
+            self.register_buffer("zeros", zeros.to(torch.float16).contiguous())
+        else:
+            self.register_buffer("qweight", torch.zeros((self.d_out, packed_cols), dtype=torch.uint8))
+            self.register_buffer("scales", torch.ones((self.d_out, n_groups), dtype=torch.float16))
+            self.register_buffer("zeros", torch.zeros((self.d_out, n_groups), dtype=torch.float16))
+
         if bias is not None:
             self.register_buffer("bias", bias.detach().to(torch.float16).contiguous())
+        elif has_bias:
+            self.register_buffer("bias", torch.zeros((self.d_out,), dtype=torch.float16))
         else:
             self.bias = None
 
@@ -82,6 +111,9 @@ class RealPacked2BitLinear(nn.Module):
             q_a = torch.round(A_fp / s_a).clamp(-127, 127).to(torch.int8).contiguous()
             self.register_buffer("A_q", q_a)
             self.register_buffer("A_s", s_a.squeeze(0).to(torch.float16).contiguous())
+        elif rank > 0 and shared_basis is not None:
+            self.register_buffer("A_q", torch.zeros((self.d_out, rank), dtype=torch.int8))
+            self.register_buffer("A_s", torch.ones((rank,), dtype=torch.float16))
         else:
             self.A_q = None
             self.A_s = None
@@ -120,14 +152,7 @@ def dreamsplit_quantize_matrix(
     U_override: torch.Tensor | None = None,
     H_deflated_override: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Run DreamSplit alternating core-absorption + ridge-floored nullspace OBS on matrix W.
-
-    Returns:
-        W_hat: Reconstructed dual-precision weight matrix (R_hat + A_q @ U_q^T)
-        R_hat: Quantized nullspace residual
-        A: Absorbed core projection A* = (W - R_hat) U
-        U: Orthonormal <BOS> core basis
-    """
+    """Run DreamSplit alternating core-absorption + ridge-floored nullspace OBS on matrix W."""
     W = W_in.float()
     if U_override is not None and H_deflated_override is not None:
         U = U_override.float()
@@ -152,6 +177,43 @@ def dreamsplit_quantize_matrix(
     else:
         W_hat = R_hat + A @ U.T
     return W_hat, R_hat, A, U
+
+
+@torch.no_grad()
+def dreamsplit_quantize_moe_experts(
+    experts_3d: torch.Tensor,
+    H_shared: torch.Tensor,
+    bits: int = 2,
+    rank: int = 64,
+    group_size: int = 64,
+    core_bits: int = 8,
+    n_iters: int = 2,
+    chunk_experts: int = 32,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """DreamSplit-MoE: Quantize all E routed experts (E, d_out, d_in) sharing ONE <BOS> core basis U.
+
+    Eliminates MoE expert starvation by computing one layer-wide <BOS> Hessian H_shared across all
+    tokens entering the MoE block, amortizing the shared basis U across all E experts (~0 overhead).
+    """
+    E, d_out, d_in = experts_3d.shape
+    sub = extract_bos_subspace(H_shared, rank=min(rank, d_in // 4))
+    Hinv, dead, perm, invperm = prepare_hinv(sub.H_deflated, bits=bits, actorder=True)
+    U = sub.U
+    U_q = quant_int8_per_col(U) if core_bits == 8 else (U.half().float() if core_bits == 16 else U)
+
+    out = torch.empty_like(experts_3d, dtype=torch.float32)
+    for e0 in range(0, E, chunk_experts):
+        e1 = min(e0 + chunk_experts, E)
+        W_blk = experts_3d[e0:e1].float().reshape((e1 - e0) * d_out, d_in)
+        A = W_blk @ U
+        R_hat = None
+        for _ in range(n_iters):
+            R = W_blk - A @ U.T
+            R_hat = gptq_apply_hinv(R, Hinv, dead, perm, invperm, bits=bits, group_size=group_size)
+            A = (W_blk - R_hat) @ U
+        A_q = quant_int8_per_col(A) if core_bits == 8 else (A.half().float() if core_bits == 16 else A)
+        out[e0:e1] = (R_hat + A_q @ U_q.T).view(e1 - e0, d_out, d_in)
+    return out.to(dtype=experts_3d.dtype), U
 
 
 @torch.no_grad()
@@ -215,6 +277,14 @@ def _gptq_2bit_packable(W_in: torch.Tensor, H_in: torch.Tensor, group_size: int 
     return Q, scales, zeros, Q_codes
 
 
+def _set_submodule(root: nn.Module, path: str, val: nn.Module):
+    parts = path.split(".")
+    cur = root
+    for p in parts[:-1]:
+        cur = getattr(cur, p)
+    setattr(cur, parts[-1], val)
+
+
 @torch.no_grad()
 def pack_model_dreamsplit_2bit(
     model: nn.Module,
@@ -224,12 +294,15 @@ def pack_model_dreamsplit_2bit(
     n_dreams: int = 64,
     seq_len: int = 128,
     batch_size: int = 8,
-    min_dim: int = 256,
+    min_dim: int = 64,
+    seed: int | None = 42,
 ) -> nn.Module:
     """Compress a HuggingFace CausalLM in-place into REAL bit-packed 2-bit + shared INT8 <BOS> Core."""
     device = next(model.parameters()).device
-    dream_seqs = sample_bos_dreams(model, tokenizer, n_seqs=n_dreams, seq_len=seq_len, batch_size=min(16, n_dreams))
-    layers = model.model.layers if hasattr(model, "model") and hasattr(model.model, "layers") else model.model.language_model.layers
+    dream_seqs = sample_bos_dreams(
+        model, tokenizer, n_seqs=n_dreams, seq_len=seq_len, batch_size=min(16, n_dreams), seed=seed
+    )
+    layers = get_decoder_layers(model)
     captured = []
 
     def to_dev(obj, dev):
@@ -267,33 +340,15 @@ def pack_model_dreamsplit_2bit(
     finally:
         layers[0] = orig_l0
 
-    def set_sub(root: nn.Module, path: str, val: nn.Module):
-        parts = path.split(".")
-        cur = root
-        for p in parts[:-1]:
-            cur = getattr(cur, p)
-        setattr(cur, parts[-1], val)
-
     for layer in layers:
         targets = [(n, m) for n, m in layer.named_modules() if isinstance(m, nn.Linear) and min(m.in_features, m.out_features) >= min_dim]
+        if not targets:
+            continue
         name_to_mod = dict(targets)
-        ptr_to_g, proj_to_g, g_rep = {}, {}, {}
-        ph = []
-        for pn, mod in targets:
-            def make_p(name):
-                def hook(_m, inp, _o):
-                    ptr = inp[0].data_ptr()
-                    if ptr not in ptr_to_g:
-                        gid = f"g{len(ptr_to_g)}"
-                        ptr_to_g[ptr] = gid
-                        g_rep[gid] = name
-                    proj_to_g[name] = ptr_to_g[ptr]
-                return hook
-            ph.append(mod.register_forward_hook(make_p(pn)))
         h0, a0, kw0 = captured[0]
-        layer(h0.to(device), *to_dev(a0, device), **to_dev(kw0, device))
-        for h in ph:
-            h.remove()
+        g_rep, g_to_p = discover_co_input_groups(
+            layer, targets, lambda: layer(h0.to(device), *to_dev(a0, device), **to_dev(kw0, device))
+        )
 
         H_acc, cnts = {}, {}
         hs = []
@@ -311,13 +366,10 @@ def pack_model_dreamsplit_2bit(
         for h in hs:
             h.remove()
 
-        g_to_p: dict[str, list[str]] = {}
-        for pn, _ in targets:
-            g_to_p.setdefault(proj_to_g[pn], []).append(pn)
-
         for gid, pnames in g_to_p.items():
             H_sc = H_acc.pop(gid) * (2.0 / max(cnts[gid], 1))
-            sub = extract_bos_subspace(H_sc, rank=min(rank, H_sc.shape[0] // 4))
+            r_use = max(1, min(rank, H_sc.shape[0] // 4))
+            sub = extract_bos_subspace(H_sc, rank=r_use)
             shared_basis = SharedInt8Basis(sub.U).to(device)
             for pn in pnames:
                 mod = name_to_mod[pn]
@@ -331,7 +383,7 @@ def pack_model_dreamsplit_2bit(
                 packed = RealPacked2BitLinear(
                     W.shape[0], W.shape[1], sc, zp, q_codes, bias=bias, A_fp=A, shared_basis=shared_basis, group_size=group_size
                 ).to(device)
-                set_sub(layer, pn, packed)
+                _set_submodule(layer, pn, packed)
 
         new_cap = []
         for hc, ac, kwc in captured:
@@ -343,3 +395,95 @@ def pack_model_dreamsplit_2bit(
             torch.cuda.empty_cache()
 
     return model
+
+
+def save_dreamsplit_2bit(
+    model: nn.Module, path: str | Path, model_id: str | None = None
+) -> None:
+    """Save a packed DreamSplit 2-bit model with layout metadata so `load_dreamsplit_2bit` can reconstruct it."""
+    basis_id_map: dict[int, str] = {}
+    bases_meta: dict[str, tuple[int, int]] = {}
+    packed_meta: dict[str, dict] = {}
+
+    for name, mod in model.named_modules():
+        if isinstance(mod, RealPacked2BitLinear):
+            bid = None
+            r = 0
+            if mod.shared_basis is not None:
+                ptr = id(mod.shared_basis)
+                if ptr not in basis_id_map:
+                    basis_id_map[ptr] = f"b{len(basis_id_map)}"
+                    bases_meta[basis_id_map[ptr]] = tuple(int(x) for x in mod.shared_basis.U_q.shape)
+                bid = basis_id_map[ptr]
+                r = int(mod.A_q.shape[1]) if mod.A_q is not None else 0
+            packed_meta[name] = {
+                "d_out": mod.d_out,
+                "d_in": mod.d_in,
+                "group_size": mod.group_size,
+                "has_bias": mod.bias is not None,
+                "basis_id": bid,
+                "rank": r,
+            }
+
+    inferred_id = model_id or getattr(getattr(model, "config", None), "_name_or_path", None)
+    payload = {
+        "format": "dreamsplit_2bit_v1",
+        "model_id": inferred_id,
+        "bases_meta": bases_meta,
+        "packed_meta": packed_meta,
+        "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+    }
+    torch.save(payload, str(path))
+
+
+def load_dreamsplit_2bit(
+    model_or_path: nn.Module | str | Path,
+    path: str | Path | None = None,
+    device: str | torch.device = "cpu",
+) -> nn.Module:
+    """Reconstruct `RealPacked2BitLinear` + shared `SharedInt8Basis` modules and load weights.
+
+    Supports two calling conventions:
+      - `load_dreamsplit_2bit(model_skeleton, "ckpt.pt", device="cuda")`
+      - `load_dreamsplit_2bit("ckpt.pt", device="cuda")` (builds skeleton from saved HF `model_id` config)
+    """
+    if isinstance(model_or_path, (str, Path)):
+        ckpt_path = model_or_path
+        model = None
+    else:
+        model = model_or_path
+        ckpt_path = path
+    if ckpt_path is None:
+        raise ValueError("Checkpoint path must be provided to load_dreamsplit_2bit.")
+
+    payload = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    if payload.get("format") != "dreamsplit_2bit_v1":
+        raise ValueError(f"Unrecognized DreamSplit checkpoint format: {payload.get('format')!r}")
+
+    if model is None:
+        model_id = payload.get("model_id")
+        if not model_id:
+            raise ValueError(
+                "Checkpoint has no saved `model_id`. Pass an initialized `model` skeleton: "
+                "`load_dreamsplit_2bit(model, path, device=...)`."
+            )
+        from transformers import AutoConfig, AutoModelForCausalLM
+
+        cfg = AutoConfig.from_pretrained(model_id)
+        model = AutoModelForCausalLM.from_config(cfg)
+
+    bases = {bid: SharedInt8Basis(shape=tuple(sh)) for bid, sh in payload["bases_meta"].items()}
+    for mod_path, meta in payload["packed_meta"].items():
+        sb = bases[meta["basis_id"]] if meta["basis_id"] is not None else None
+        packed = RealPacked2BitLinear(
+            d_out=meta["d_out"],
+            d_in=meta["d_in"],
+            group_size=meta["group_size"],
+            has_bias=meta["has_bias"],
+            shared_basis=sb,
+            rank=meta["rank"],
+        )
+        _set_submodule(model, mod_path, packed)
+
+    model.load_state_dict(payload["state_dict"], strict=True)
+    return model.to(device).eval()

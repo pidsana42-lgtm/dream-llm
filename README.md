@@ -3,6 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![PyTorch 2.1+](https://img.shields.io/badge/pytorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
+[![Release: v0.2.0](https://img.shields.io/badge/release-v0.2.0-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.2.0)
 
 **One mathematical core — unconditional `<BOS>` self-excavation — powering continual learning, RL, distillation, weight-space exploration, sub-4-bit quantization (Dense & MoE), structured pruning, and base-model recovery with zero external data.**
 
@@ -12,7 +13,7 @@
 
 Seed any pretrained or unified LLM with **only its beginning-of-sequence token `<BOS>`** (or `<|endoftext|>` fallback) and sample $n=64$ unconditional rollouts (*self-dreams*, ~15–40 s on a single GPU). Accumulating layer input covariance $H_{\text{BOS}} = \frac{2}{N} X_{\text{BOS}}^\top X_{\text{BOS}}$ splits every linear layer's input space into two orthogonal zones:
 
-1. **Protected Core** $\operatorname{span}(U)$ — the top-$r$ eigenvectors of $H_{\text{BOS}}$ ($\approx 1\text{--}4\%$ of dimensions), encoding the model's multi-domain language, code, and reasoning manifold.
+1. **Protected Core** $\operatorname{span}(U)$ — the top-$r$ eigenvectors of $H_{\text{BOS}}$ ($\approx 1\text{--}4\%$ of dimensions), encoding the model's dominant language, code, and reasoning manifold.
 2. **Nullspace** $P_\perp = I - U U^\top$ — the remaining $\approx 96\text{--}99\%$ orthogonal complement where gradients, exploration noise, quantization residuals, and pruning masks can operate without destroying prior capabilities.
 
 ---
@@ -21,11 +22,11 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 
 | Module | Algorithm | Purpose | External Data |
 |---|---|---|---|
-| `dream.bos` | **`<BOS>` Self-Excavation** | Unconditional rollout sampling, Hessian accumulation, ridge-floored subspace extraction | **Zero** |
-| `dream.nullspace` | **`DreamNull`** (SFT / GRPO / OPD) | Nullspace gradient projection $G \leftarrow G(I - UU^\top)$ for continual learning & reference-free RL (`-50%` VRAM) | **Zero** |
-| `dream.walk` | **`DreamWalk`** | Nullspace weight-space perturbation for diverse Pass@$k$ rollouts even at $T=0$ greedy | **Zero** |
-| `dream.quant` | **`DreamQuant-BOS` & `DreamAWQ-BOS`** | Zero-data 3-bit/4-bit GPTQ & AWQ eliminating external calibration overfitting | **Zero** |
-| `dream.split` | **`DreamSplit` & `DreamSplit-MoE`** | Dual-precision **INT8 `<BOS>` Core** (shared across co-input layers & all MoE experts) + **real bit-packed 2-bit/3-bit Nullspace Residual** with Exact Core Absorption $A^* = (W - \widehat{R})U$ | **Zero** |
+| `dream.bos` | **`<BOS>` Self-Excavation** | Unconditional rollout sampling (`seed`-reproducible), multi-arch layer discovery (`Llama`/`Qwen`/`Mistral`/`GPT-2`/`OPT`/`GPT-NeoX`/multimodal), aliasing-safe co-input grouping, Hessian accumulation, ridge-floored subspace extraction | **Zero** |
+| `dream.nullspace` | **`DreamNull`** (SFT / GRPO / OPD) | Nullspace gradient hooks + **`NullspaceOptimizerWrapper`** enforcing exact post-step $\Delta W \leftarrow \Delta W(I - UU^\top)$ (zero leakage even under Adam/AdamW weight decay & adaptive scaling) | **Zero** |
+| `dream.walk` | **`DreamWalk`** | **`BatchedDreamWalkContext`** (zero weight mutation, low-rank forward hooks, `<15 MB` overhead, $G$ independent walks in one batch) + **`DreamWalkContext`** (exact bit-for-bit FP16/BF16 snapshot restore) | **Zero** |
+| `dream.quant` | **`DreamQuant-BOS` & `DreamAWQ-BOS`** | Zero-data 3-bit/4-bit simulated GPTQ & AWQ eliminating external calibration overfitting | **Zero** |
+| `dream.split` | **`DreamSplit` & `DreamSplit-MoE`** | Dual-precision **INT8 `<BOS>` Core** (shared across co-input layers & all MoE experts via `dreamsplit_quantize_moe_experts`) + **real `uint8` bit-packed 2-bit Residual** with Exact Core Absorption $A^* = (W - \widehat{R})U$, plus **`save_dreamsplit_2bit` / `load_dreamsplit_2bit`** | **Zero** |
 | `dream.wanda` | **`DreamWanda-BOS` & `DreamSplit-Wanda`** | Zero-data 50% unstructured and hardware **2:4 structured pruning** with Exact Core Absorption | **Zero** |
 | `dream.sidefile` | **`DreamSide`** | 1-bit / 2-bit / 3-bit `<BOS>`-OBS delta side files for base-model recovery (`-39%` 1-bit KL) | **Zero** |
 
@@ -33,8 +34,10 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 
 ## Installation
 
+Pin to a tagged release for reproducibility:
+
 ```bash
-pip install git+https://github.com/pidsana42-lgtm/dream-llm.git
+pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.2.0"
 ```
 
 Or for local development:
@@ -50,54 +53,74 @@ pytest -v
 
 ## Quickstart
 
-### 1. Real Bit-Packed 2-Bit `DreamSplit` (CLI or Python)
+### 1. Real Bit-Packed 2-Bit `DreamSplit` — Compress, Save & Reload
 
 ```bash
-# Compress any CausalLM to real uint8 2-bit + shared INT8 <BOS> Core
+# Compress any CausalLM to real uint8 2-bit + shared INT8 <BOS> Core and save checkpoint
 dream split --model Qwen/Qwen2.5-3B-Instruct --rank 64 --group-size 64 --save dreamsplit_3b.pt
 
-# Or zero-data 3-bit DreamAWQ-BOS / DreamQuant-BOS
+# Or zero-data 3-bit DreamAWQ-BOS / DreamQuant-BOS (simulated fake-quant evaluation)
 dream quant --model Qwen/Qwen2.5-7B-Instruct --method dreamawq --bits 3
 ```
 
 ```python
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from dream import pack_model_dreamsplit_2bit
+from dream import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit
 
 tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-3B-Instruct")
-model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-3B-Instruct", dtype=torch.float16).cuda()
+model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-3B-Instruct", torch_dtype=torch.float16).cuda()
 
-pack_model_dreamsplit_2bit(model, tok, rank=64, group_size=64, n_dreams=64)
+pack_model_dreamsplit_2bit(model, tok, rank=64, group_size=64, n_dreams=64, seed=42)
+save_dreamsplit_2bit(model, "dreamsplit_3b.pt", model_id="Qwen/Qwen2.5-3B-Instruct")
+
+# Reload later onto any device with real packed 2-bit weights & shared INT8 cores intact:
+reloaded = load_dreamsplit_2bit("dreamsplit_3b.pt", device="cuda")
 ```
 
-### 2. `DreamNull` Continual Learning / Reference-Free GRPO
+### 2. `DreamNull` Continual Learning (AdamW-Safe!)
 
 ```python
-from dream import sample_bos_dreams, collect_layer_hessians, extract_bos_subspace, attach_nullspace_gradient_hooks
+import torch
+from dream import (
+    sample_bos_dreams, get_decoder_layers, collect_layer_hessians,
+    extract_bos_subspace, NullspaceOptimizerWrapper,
+)
 
-dreams = sample_bos_dreams(model, tok, n_seqs=64, seq_len=128)
-targets = {f"l{i}": layer.mlp.down_proj for i, layer in enumerate(model.model.layers)}
+dreams = sample_bos_dreams(model, tok, n_seqs=64, seq_len=128, seed=42)
+targets = {f"l{i}": layer.mlp.down_proj for i, layer in enumerate(get_decoder_layers(model))}
 H_map, _ = collect_layer_hessians(model, dreams, targets)
 bases = {k: extract_bos_subspace(H, rank=64).U for k, H in H_map.items()}
-handles = attach_nullspace_gradient_hooks(targets, bases)
+
+# Freeze non-target layers so only nullspace-protected weights update
+target_params = {m.weight for m in targets.values()}
+for p in model.parameters():
+    p.requires_grad_(p in target_params)
+
+# NullspaceOptimizerWrapper projects BOTH gradients AND post-step weight deltas (zero AdamW leak!)
+opt = NullspaceOptimizerWrapper(
+    torch.optim.AdamW([m.weight for m in targets.values()], lr=2e-5, weight_decay=0.01),
+    targets, bases,
+)
 ```
 
-### 3. `DreamWalk` Zero-Collapse Greedy Exploration
+### 3. `DreamWalk` Zero-Drift Batched Exploration
 
 ```python
-from dream import DreamWalkContext
+from dream import BatchedDreamWalkContext
 
-for seed in (1, 2, 3):
-    with DreamWalkContext(targets, bases, sigma=0.35, seed=seed):
-        out = model.generate(**inputs, max_new_tokens=128, do_sample=False)
+# Zero weight mutation, <15 MB hook overhead, G=3 independent walks in ONE forward pass!
+# Start conservative (sigma=0.08–0.15); raise to 0.25–0.30 for hard reasoning Pass@k.
+inputs = tok([prompt] * 3, return_tensors="pt").to(model.device)
+with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, seed=42):
+    out = model.generate(**inputs, max_new_tokens=128, do_sample=False)
 ```
 
 ---
 
 ## Key Verified Results
 
-### Zero-Data 3-Bit Quantization across 7 Unified Models (`1B–7B`, `W3G128`, matched `8,192` tokens)
+### 1. Zero-Data 3-Bit Quantization across 7 Unified Models (`1B–7B`, `W3G128`, matched `8,192` tokens)
 
 | Method (`W3G128`, 7-Model Mean) | Calibration Data | Wiki PPL ↓ | Code PPL ↓ | Math PPL ↓ | ARC-Easy ↑ | GSM8K ↑ |
 |---|---|---:|---:|---:|---:|---:|
@@ -109,10 +132,35 @@ for seed in (1, 2, 3):
 | WikiText-AWQ | WikiText-2 | 20.91 | 5.40 | 7.68 | **61.71%** | 17.71% |
 | **DreamAWQ-BOS (Ours)** | **Zero (`<BOS>`)** | **20.83** | 5.29 | **7.56** | 60.86% | **23.43%** |
 
-### Sub-3-Bit Dual-Precision `DreamSplit` (`W2G64` + Shared INT8 `<BOS>` Core)
+### 2. Real Bit-Packed 2-Bit `DreamSplit` (`Qwen2.5-3B-Instruct`, NVIDIA T4)
 
-- **`Qwen2.5-3B-Instruct` (`W2G64`, `2.81` eff. bits/param):** `DreamSplit-INT8` achieves **Code PPL `5.90`** (`3.98×` better than `WikiText-GPTQ 23.51`, `2.28×` better than iso-bitwidth `WikiSplit 13.43`) and **ARC-Easy `61.0%`** (`+14.0 pp` over `WikiSplit 47.0%`). At `W3G128` (`3.55b`), `DreamSplit` reaches **`32.0%` GSM8K**, exceeding the FP16 baseline (`30.0%`).
-- **`IBM Granite-3.1-1B-A400M` (`768` MoE Experts, `W3G128`):** `<BOS>` self-dreams increase minimum expert hits **`7.1×`** over WikiText (`121` vs. `17`, `0.00%` starved `<50`), and `DreamSplit-MoE` recovers **`100.0%` of FP16 ARC-Easy (`60.0%`)** while cutting WikiText PPL `-26%` below `WikiText-GPTQ`.
+| Arm | Transformer Layers VRAM | Total CUDA VRAM | Pure-PyTorch Speed | Qualitative Generation (`merge_intervals`, GSM8K, Science) |
+|---|---:|---:|---:|---|
+| FP16 Baseline | `5,549.5 MB` | `6,285.6 MB` | `22.15 tok/s` | Coherent code, math, Thai & science |
+| Real Packed `W2G64` WikiText-GPTQ | `867.5 MB` (`6.40×`) | `1,498.9 MB` | `2.17 tok/s` | **Total collapse** (infinite repetition loops on 4/4 prompts) |
+| **Real Packed `W2G64` DreamSplit (INT8 `r=64`)** | **`973.1 MB` (`5.70×`)** | **`1,605.4 MB` (`3.91×`)** | `2.12 tok/s` | **Coherent Python, step-by-step LaTeX math & science** (`+105.6 MB` core overhead) |
+
+- **Benchmark metrics (`Qwen2.5-3B-Instruct`, `W2G64`, `2.81` eff. bits/param):** `DreamSplit-INT8` achieves **Code PPL `5.90`** (`3.98×` better than `WikiText-GPTQ 23.51`, `2.28×` better than iso-bitwidth `WikiSplit 13.43`) and **ARC-Easy `61.0%`** (`+14.0 pp` over `WikiSplit 47.0%`). At `W3G128` (`3.55b`), `DreamSplit` reaches **`32.0%` GSM8K** (exceeding FP16 `30.0%`).
+- **MoE (`IBM Granite-3.1-1B-A400M`, `768` Experts, `W3G128`):** `<BOS>` self-dreams increase minimum expert hits **`7.1×`** over WikiText (`121` vs. `17`, `0.00%` starved `<50`), and `DreamSplit-MoE` recovers **`100.0%` of FP16 ARC-Easy (`60.0%`)** while cutting WikiText PPL `-26%` below `WikiText-GPTQ`.
+
+### 3. `DreamWalk` Zero-Drift Weight-Space Exploration
+
+- **Stability (`DeepSeek-R1-Distill-Qwen-1.5B`, matched norm $\sigma=0.08$):** Cuts validation $\Delta$PPL by **`45×`** (`+0.005` vs. `+0.237` for isotropic PSN) and KL drift by **`40%`** (`0.0385` vs. `0.0639`), while principal-subspace noise diverges to `5.5 × 10^6` PPL at $\sigma=0.06$.
+- **Hard Reasoning (`48` tasks: `24` Knights & Knaves + `24` MATH-500 L4–5, `Qwen2.5-1.5B-Instruct`, $K=8$):** At matched $\sigma=0.25$, `DreamWalk` achieves **`3.0×` higher Pass@8** (`37.50%` vs. `12.50%` isotropic PSN) and **`2.3×` lower collapse** (`0.78%` vs. `1.82%`). Pure greedy `DreamWalk` ($T=0$, $\sigma=0.30$) reaches **`33.33%` Pass@8** with the lowest collapse rate across all arms (`0.52%` vs. `1.56%` for standard $T=0.7$ sampling).
+- **Online GRPO (`60` steps on hard K&K):** Cuts zero-variance rollout groups from `97.08%` (standard GRPO) and `92.50%` (PSN-GRPO) down to **`27.92%`** (`6.2%–7.5%` through step 40).
+
+---
+
+## Known Limitations & Design Notes
+
+We prefer being transparent about current scope and trade-offs:
+
+1. **Simulated vs. Real-Packed Quantization:** `dream quant` (`dream.quant`) performs *simulated* (fake-quantized FP16/BF16) GPTQ/AWQ for fast perplexity/accuracy benchmarking and does **not** reduce disk/VRAM footprint. Use `dream split` (`pack_model_dreamsplit_2bit` / `save_dreamsplit_2bit` / `load_dreamsplit_2bit`) for **real `uint8` 4×-packed 2-bit** VRAM and file-size reduction (`5.70×` transformer layer reduction).
+2. **Pure-PyTorch 2-Bit Inference Throughput:** `RealPacked2BitLinear` unpacks `uint8` weights on the fly in pure PyTorch (`~2.1 tok/s` on T4 for 3B vs. `22.2 tok/s` FP16 cuBLAS). The current implementation prioritizes portability and true VRAM savings; fused Triton / CUDA dequant-GEMV kernels are planned for a future release.
+3. **`<BOS>` Prior Tail Languages & Rare Domains:** `<BOS>` self-dreams protect capabilities proportionally to their prevalence in the model's unconditional prior. Low-frequency tail languages (e.g., Thai in a predominantly English/Chinese model such as `Qwen2.5-3B`) may degrade more at aggressive 2-bit compression than English/code/math.
+4. **DreamWalk Concurrency & Noise Scale:** Use `BatchedDreamWalkContext` (forward hooks, zero weight mutation, `<15 MB` overhead) whenever running batched rollouts or avoiding memory duplication. In-place `DreamWalkContext` restores weights bit-identically via snapshot copy (pass `backup_on_cpu=True` to avoid GPU RAM duplication), but is not safe for concurrent multi-request serving. Start with conservative `sigma=0.05–0.15` before pushing to `0.25–0.30`.
+5. **DreamNull Training Scope:** `NullspaceOptimizerWrapper` protects the exact modules passed in `targets` (and prevents Adam/AdamW weight-decay and adaptive scaling leakage into $\operatorname{span}(U)$). Freeze non-target layers manually if desired. Full GRPO/OPD training loops and paper benchmark reproduction scripts are released in the companion paper Zenodo archives rather than bundled into this core library.
+6. **Architecture & MoE Support:** `get_decoder_layers()` locates decoder blocks across `Llama`/`Qwen`/`Mistral`/`Gemma`/`OPT`/`GPT-NeoX`/`Granite`/multimodal families; quantization (`dream quant` / `dream split`) targets standard `nn.Linear` projections (legacy `GPT-2` `Conv1D` layers are not auto-converted). For MoE models, call `dreamsplit_quantize_moe_experts()` directly on each MoE block's stacked expert weights to share one `<BOS>` basis across all $E$ experts.
 
 ---
 
@@ -125,11 +173,11 @@ dream-llm/
 ├── README.md
 ├── src/dream/
 │   ├── __init__.py       # Top-level exports
-│   ├── bos.py            # Unconditional <BOS> self-excavation & subspace extraction
-│   ├── nullspace.py      # DreamNull continual SFT / GRPO / OPD gradient hooks
-│   ├── walk.py           # DreamWalk nullspace weight exploration
+│   ├── bos.py            # Unconditional <BOS> self-excavation, multi-arch & co-input grouping
+│   ├── nullspace.py      # DreamNull gradient hooks + AdamW-safe NullspaceOptimizerWrapper
+│   ├── walk.py           # BatchedDreamWalkContext (zero-mutation hooks) & DreamWalkContext
 │   ├── quant.py          # DreamQuant-BOS (GPTQ) & DreamAWQ-BOS (AWQ)
-│   ├── split.py          # DreamSplit & real uint8 bit-packed 2-bit + INT8 Core
+│   ├── split.py          # DreamSplit, DreamSplit-MoE, real uint8 2-bit pack/save/load
 │   ├── wanda.py          # DreamWanda-BOS & DreamSplit-Wanda (50% & 2:4 pruning)
 │   ├── sidefile.py       # DreamSide 1/2/3-bit base-recovery delta side files
 │   └── cli.py            # `dream` CLI entrypoint

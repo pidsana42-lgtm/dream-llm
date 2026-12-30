@@ -9,7 +9,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dream.bos import sample_bos_dreams
+from dream.bos import discover_co_input_groups, get_decoder_layers, sample_bos_dreams
 
 
 def fit_group_qparams_mse(W_blk: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -186,7 +186,7 @@ def quantize_model_dream(
     dtype = next(model.parameters()).dtype
     dream_seqs = sample_bos_dreams(model, tokenizer, n_seqs=n_dreams, seq_len=seq_len, batch_size=min(16, n_dreams))
 
-    layers = model.model.layers if hasattr(model, "model") and hasattr(model.model, "layers") else model.model.language_model.layers
+    layers = get_decoder_layers(model)
     captured = []
 
     def to_dev(obj, dev):
@@ -226,24 +226,13 @@ def quantize_model_dream(
 
     for layer in layers:
         targets = [(n, m) for n, m in layer.named_modules() if isinstance(m, nn.Linear) and min(m.in_features, m.out_features) >= min_dim]
+        if not targets:
+            continue
         name_to_mod = dict(targets)
-        ptr_to_g, proj_to_g, g_rep = {}, {}, {}
-        ph = []
-        for pn, mod in targets:
-            def make_p(name):
-                def hook(_m, inp, _o):
-                    ptr = inp[0].data_ptr()
-                    if ptr not in ptr_to_g:
-                        gid = f"g{len(ptr_to_g)}"
-                        ptr_to_g[ptr] = gid
-                        g_rep[gid] = name
-                    proj_to_g[name] = ptr_to_g[ptr]
-                return hook
-            ph.append(mod.register_forward_hook(make_p(pn)))
         h0, a0, kw0 = captured[0]
-        layer(h0.to(device), *to_dev(a0, device), **to_dev(kw0, device))
-        for h in ph:
-            h.remove()
+        g_rep, g_to_p = discover_co_input_groups(
+            layer, targets, lambda: layer(h0.to(device), *to_dev(a0, device), **to_dev(kw0, device))
+        )
 
         H_acc, abs_acc, cnts = {}, {}, {}
         hs = []
@@ -263,10 +252,6 @@ def quantize_model_dream(
             layer(hc.to(device), *to_dev(ac, device), **to_dev(kwc, device))
         for h in hs:
             h.remove()
-
-        g_to_p: dict[str, list[str]] = {}
-        for pn, _ in targets:
-            g_to_p.setdefault(proj_to_g[pn], []).append(pn)
 
         for gid, pnames in g_to_p.items():
             H = H_acc.pop(gid)

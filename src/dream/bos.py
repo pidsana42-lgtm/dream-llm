@@ -11,10 +11,79 @@ import torch.nn as nn
 @dataclass
 class SubspaceDecomposition:
     """Top-r <BOS> core basis U and ridge-floored deflated Hessian H_null."""
-    U: torch.Tensor              # (d_in, r) orthonormal top-r eigenvectors of H_BOS
+    U: torch.Tensor                # (d_in, r) orthonormal top-r eigenvectors of H_BOS
     eigenvalues_top: torch.Tensor  # (r,) top-r eigenvalues
-    tail_floor: float            # lambda_{r+1} floor for numerical stability
-    H_deflated: torch.Tensor     # (d_in, d_in) ridge-floored deflated Hessian for nullspace OBS
+    tail_floor: float              # lambda_{r+1} floor for numerical stability
+    H_deflated: torch.Tensor       # (d_in, d_in) ridge-floored deflated Hessian for nullspace OBS
+
+
+def get_decoder_layers(model: nn.Module) -> nn.ModuleList:
+    """Locate transformer decoder blocks across Llama/Qwen/Mistral, Multimodal, GPT-2, OPT, and GPT-NeoX."""
+    for path in (
+        ("model", "layers"),
+        ("model", "language_model", "layers"),
+        ("model", "llm", "layers"),
+        ("transformer", "h"),
+        ("model", "decoder", "layers"),
+        ("gpt_neox", "layers"),
+    ):
+        cur = model
+        ok = True
+        for attr in path:
+            if hasattr(cur, attr):
+                cur = getattr(cur, attr)
+            else:
+                ok = False
+                break
+        if ok and isinstance(cur, nn.ModuleList):
+            return cur
+    raise ValueError(
+        f"Unsupported model architecture {type(model).__name__}: could not locate decoder ModuleList."
+    )
+
+
+def discover_co_input_groups(
+    layer: nn.Module,
+    targets: list[tuple[str, nn.Linear]],
+    sample_forward_fn,
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Safely discover linear projections sharing the identical input tensor without allocator aliasing.
+
+    Retains references to all observed input tensors for the duration of the probe forward pass so
+    PyTorch's caching allocator cannot recycle a `data_ptr()` between distinct sub-blocks.
+    """
+    ptr_to_group: dict[int, str] = {}
+    proj_to_group: dict[str, str] = {}
+    group_rep: dict[str, str] = {}
+    _keep_alive: list[torch.Tensor] = []  # prevents data_ptr reuse during probe!
+
+    handles = []
+    for pname, mod in targets:
+        def make_probe(name: str):
+            def hook(_m, inp, _o):
+                t = inp[0]
+                _keep_alive.append(t)
+                ptr = t.data_ptr()
+                if ptr not in ptr_to_group:
+                    gid = f"g{len(ptr_to_group)}"
+                    ptr_to_group[ptr] = gid
+                    group_rep[gid] = name
+                proj_to_group[name] = ptr_to_group[ptr]
+            return hook
+        handles.append(mod.register_forward_hook(make_probe(pname)))
+
+    try:
+        sample_forward_fn()
+    finally:
+        for h in handles:
+            h.remove()
+        _keep_alive.clear()
+
+    group_to_projs: dict[str, list[str]] = {}
+    for pname, _ in targets:
+        if pname in proj_to_group:
+            group_to_projs.setdefault(proj_to_group[pname], []).append(pname)
+    return group_rep, group_to_projs
 
 
 def resolve_bos_token_id(tokenizer) -> int:
@@ -41,8 +110,17 @@ def sample_bos_dreams(
     batch_size: int = 16,
     temperature: float = 1.0,
     top_p: float = 0.95,
+    seed: int | None = 42,
 ) -> list[torch.Tensor]:
-    """Generate `n_seqs` unconditional rollouts seeded solely with <BOS> (zero external data)."""
+    """Generate `n_seqs` unconditional rollouts seeded solely with <BOS> (zero external data).
+
+    Sets a deterministic seed by default (`seed=42`) so calibration is reproducible across runs.
+    """
+    if seed is not None:
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+
     device = next(model.parameters()).device
     raw_bos = resolve_bos_token_id(tokenizer)
     was_training = model.training
@@ -78,11 +156,7 @@ def extract_bos_subspace(
     rank: int = 64,
     min_floor: float = 1e-4,
 ) -> SubspaceDecomposition:
-    """Extract the top-r orthonormal <BOS> core basis U and ridge-floored deflated Hessian.
-
-    By flooring the top-r eigenvalues down to lambda_{r+1} (rather than zero), the deflated
-    Hessian remains strictly positive definite for stable sub-4-bit Cholesky OBS solves.
-    """
+    """Extract top-r orthonormal <BOS> core basis U and ridge-floored deflated Hessian."""
     H_sym = 0.5 * (H.float() + H.float().T)
     evals, evecs = torch.linalg.eigh(H_sym)
     d_in = evecs.shape[1]

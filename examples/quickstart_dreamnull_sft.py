@@ -1,11 +1,12 @@
-"""Quickstart: Zero-data DreamNull continual learning via <BOS> nullspace gradient projection."""
+"""Quickstart: Zero-data DreamNull continual learning via AdamW-safe <BOS> nullspace projection."""
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from dream import (
-    attach_nullspace_gradient_hooks,
+    NullspaceOptimizerWrapper,
     collect_layer_hessians,
     extract_bos_subspace,
+    get_decoder_layers,
     sample_bos_dreams,
 )
 
@@ -13,16 +14,24 @@ MODEL_ID = "Qwen/Qwen2.5-1.5B-Instruct"
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
 tok = AutoTokenizer.from_pretrained(MODEL_ID)
-model = AutoModelForCausalLM.from_pretrained(MODEL_ID, dtype=torch.float16).to(device)
+model = AutoModelForCausalLM.from_pretrained(MODEL_ID, torch_dtype=torch.float16).to(device)
 
-# 1. Sample 64 unconditional <BOS> self-dreams (zero replay buffer!)
-dreams = sample_bos_dreams(model, tok, n_seqs=64, seq_len=128)
+# 1. Sample 64 unconditional <BOS> self-dreams (zero replay buffer, reproducible seed!)
+dreams = sample_bos_dreams(model, tok, n_seqs=64, seq_len=128, seed=42)
 
 # 2. Extract top-r <BOS> core basis U for target MLP down_proj layers
-targets = {f"l{i}": layer.mlp.down_proj for i, layer in enumerate(model.model.layers)}
+layers = get_decoder_layers(model)
+targets = {f"l{i}": layer.mlp.down_proj for i, layer in enumerate(layers)}
 H_map, _ = collect_layer_hessians(model, dreams, targets)
 bases = {k: extract_bos_subspace(H, rank=64).U for k, H in H_map.items()}
 
-# 3. Attach backward hooks enforcing G <- G (I - U U^T) on every SFT / GRPO / OPD step!
-handles = attach_nullspace_gradient_hooks(targets, bases)
-print(f"Attached {len(handles)} DreamNull nullspace gradient hooks.")
+# 3. Freeze non-target layers so only nullspace-protected weights update
+target_params = {m.weight for m in targets.values()}
+for p in model.parameters():
+    p.requires_grad_(p in target_params)
+
+# 4. Wrap AdamW with NullspaceOptimizerWrapper: projects BOTH gradients AND post-step
+#    weight deltas (dW <- dW (I - U U^T)), preventing AdamW weight-decay / adaptive leakage!
+base_opt = torch.optim.AdamW([m.weight for m in targets.values()], lr=2e-5, weight_decay=0.01)
+opt = NullspaceOptimizerWrapper(base_opt, targets, bases)
+print(f"Ready: {len(targets)} layers protected with AdamW-safe DreamNull projection.")

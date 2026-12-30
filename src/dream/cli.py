@@ -9,7 +9,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from dream import __version__
 from dream.quant import quantize_model_dream
-from dream.split import pack_model_dreamsplit_2bit
+from dream.split import pack_model_dreamsplit_2bit, save_dreamsplit_2bit
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -20,7 +20,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"dream-llm {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_q = sub.add_parser("quant", help="Zero-data DreamQuant-BOS or DreamAWQ-BOS quantization")
+    p_q = sub.add_parser("quant", help="Zero-data DreamQuant-BOS or DreamAWQ-BOS (simulated quantization)")
     p_q.add_argument("--model", required=True, help="HuggingFace model ID or local path")
     p_q.add_argument("--method", choices=["dreamawq", "dreamquant"], default="dreamawq")
     p_q.add_argument("--bits", type=int, default=3, choices=[2, 3, 4])
@@ -28,19 +28,22 @@ def main(argv: list[str] | None = None) -> int:
     p_q.add_argument("--n-dreams", type=int, default=64)
     p_q.add_argument("--save", default=None, help="Optional output directory to save quantized checkpoint")
 
-    p_s = sub.add_parser("split", help="Real bit-packed 2-bit DreamSplit + INT8 <BOS> Core")
+    p_s = sub.add_parser("split", help="Real bit-packed uint8 2-bit DreamSplit + INT8 <BOS> Core")
     p_s.add_argument("--model", required=True, help="HuggingFace model ID or local path")
     p_s.add_argument("--rank", type=int, default=64)
     p_s.add_argument("--group-size", type=int, default=64)
     p_s.add_argument("--n-dreams", type=int, default=64)
-    p_s.add_argument("--save", default=None, help="Optional path (.pt) to save packed state_dict")
+    p_s.add_argument("--save", default=None, help="Optional path (.pt) to save loadable DreamSplit checkpoint")
 
     args = parser.parse_args(argv)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.float16 if device.type == "cuda" else torch.float32
 
     tok = AutoTokenizer.from_pretrained(args.model)
-    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype, low_cpu_mem_usage=True).to(device).eval()
+    # Use `torch_dtype=` for compatibility across transformers 4.45 through 5.x!
+    model = AutoModelForCausalLM.from_pretrained(
+        args.model, torch_dtype=dtype, low_cpu_mem_usage=True
+    ).to(device).eval()
 
     if args.cmd == "quant":
         quantize_model_dream(
@@ -57,8 +60,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"Packed {args.model} into real 2-bit uint8 + INT8 <BOS> Core (r={args.rank}).")
         if args.save:
-            torch.save(model.state_dict(), args.save)
-            print(f"Saved packed DreamSplit state_dict to {args.save}")
+            save_dreamsplit_2bit(model, args.save, model_id=args.model)
+            print(f"Saved loadable DreamSplit checkpoint to {args.save}")
     return 0
 
 

@@ -1,9 +1,11 @@
-"""DreamNull: Zero-Data <BOS> Nullspace Gradient Projection for Continual SFT, GRPO, and OPD.
+"""DreamNull: Zero-Data <BOS> Nullspace Projection for Continual SFT, GRPO, and OPD.
 
-Projects parameter gradients G onto the orthogonal complement of the model's <BOS> core basis U:
-    G_null = G (I - U U^T) = G - (G U) U^T
-guaranteeing first-order invariance on pretrained/prior capabilities without replay buffers or
-reference models (50% lower VRAM for continual RL / GRPO).
+Includes BOTH:
+  1. `attach_nullspace_gradient_hooks`: projects raw gradients G <- G (I - U U^T) (exact for SGD).
+  2. `NullspaceOptimizerWrapper`: wraps ANY optimizer (including Adam / AdamW with adaptive
+     second moments and decoupled weight decay!) and projects the ACTUAL weight update
+     Delta_W = W_new - W_old <- Delta_W (I - U U^T) after every `step()`, guaranteeing exact
+     zero leakage into the protected <BOS> core even under AdamW!
 """
 from __future__ import annotations
 
@@ -29,9 +31,10 @@ class NullspaceProjector:
 
     @torch.no_grad()
     def project_grad(self, grad: torch.Tensor) -> torch.Tensor:
-        """Project gradient G (d_out, d_in) -> G - (G U) U^T strictly into the <BOS> nullspace."""
-        U = self.U.to(device=grad.device, dtype=grad.dtype)
-        return grad - (grad @ U) @ U.T
+        """Project gradient or weight delta M (d_out, d_in) -> M - (M U) U^T into the <BOS> nullspace."""
+        U = self.U.to(device=grad.device, dtype=torch.float32)
+        m_f = grad.float()
+        return (m_f - (m_f @ U) @ U.T).to(dtype=grad.dtype)
 
     @torch.no_grad()
     def core_leakage(self, delta_w: torch.Tensor) -> float:
@@ -48,9 +51,11 @@ def attach_nullspace_gradient_hooks(
     modules: dict[str, nn.Linear],
     bases: dict[str, torch.Tensor],
 ) -> list[torch.utils.hooks.RemovableHandle]:
-    """Attach PyTorch backward gradient hooks that enforce G <- G (I - U U^T) on every step.
+    """Attach PyTorch backward gradient hooks enforcing G <- G (I - U U^T).
 
-    Compatible with standard SFT, LoRA (attach to LoRA `lora_A.weight`), GRPO, and OPD.
+    Note: For adaptive optimizers (Adam / AdamW with weight decay), prefer `NullspaceOptimizerWrapper`,
+    which additionally projects the post-step weight update so adaptive scaling & weight decay cannot
+    leak into span(U).
     """
     handles: list[torch.utils.hooks.RemovableHandle] = []
     for name, mod in modules.items():
@@ -65,3 +70,57 @@ def attach_nullspace_gradient_hooks(
 
         handles.append(mod.weight.register_hook(make_hook(proj)))
     return handles
+
+
+class NullspaceOptimizerWrapper:
+    """AdamW-safe wrapper enforcing exact zero core leakage after every optimizer step.
+
+    Adaptive optimizers (Adam/AdamW) rescale gradients coordinate-wise by 1/sqrt(v_t) and apply
+    decoupled weight decay, both of which rotate a nullspace gradient back into span(U). Wrapping
+    the optimizer with `NullspaceOptimizerWrapper` projects:
+        1. Raw gradients (optional, keeps Adam momentum clean), AND
+        2. The exact post-step parameter update Delta_W = W_after - W_before <- Delta_W (I - U U^T).
+    """
+
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        modules: dict[str, nn.Linear],
+        bases: dict[str, torch.Tensor],
+        project_grads: bool = True,
+    ):
+        self.optimizer = optimizer
+        self.projectors: list[tuple[nn.Parameter, NullspaceProjector]] = [
+            (mod.weight, NullspaceProjector(bases[name]))
+            for name, mod in modules.items()
+            if name in bases
+        ]
+        self.project_grads = project_grads
+
+    def zero_grad(self, set_to_none: bool = True):
+        return self.optimizer.zero_grad(set_to_none=set_to_none)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        snapshots = []
+        for param, proj in self.projectors:
+            if not param.requires_grad:
+                continue
+            if self.project_grads and param.grad is not None:
+                param.grad.copy_(proj.project_grad(param.grad))
+            snapshots.append((param, proj, param.data.detach().clone()))
+
+        loss = self.optimizer.step(closure) if closure is not None else self.optimizer.step()
+
+        # Project the exact post-step update Delta_W = W_new - W_old strictly into the nullspace!
+        for param, proj, w_old in snapshots:
+            delta = param.data.float() - w_old.float()
+            delta_null = proj.project_grad(delta)
+            param.data.copy_((w_old.float() + delta_null).to(dtype=param.dtype))
+        return loss
+
+    def state_dict(self):
+        return self.optimizer.state_dict()
+
+    def load_state_dict(self, state_dict):
+        return self.optimizer.load_state_dict(state_dict)

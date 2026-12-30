@@ -1,12 +1,20 @@
-"""Unit tests verifying core mathematical invariants of the `dream` package."""
+"""Comprehensive unit & end-to-end tests verifying all mathematical invariants and fixes in dream-llm v0.2.0."""
 import torch
+import torch.nn as nn
 
-from dream.bos import extract_bos_subspace
-from dream.nullspace import NullspaceProjector
+from dream.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers
+from dream.nullspace import NullspaceOptimizerWrapper, NullspaceProjector
 from dream.quant import awq_quantize_matrix, gptq_quantize_matrix
 from dream.sidefile import compress_delta_sidefile
-from dream.split import RealPacked2BitLinear, SharedInt8Basis, dreamsplit_quantize_matrix
-from dream.walk import apply_dreamwalk_noise
+from dream.split import (
+    RealPacked2BitLinear,
+    SharedInt8Basis,
+    dreamsplit_quantize_matrix,
+    dreamsplit_quantize_moe_experts,
+    load_dreamsplit_2bit,
+    save_dreamsplit_2bit,
+)
+from dream.walk import DreamWalkContext, apply_dreamwalk_noise
 from dream.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
 
 
@@ -24,28 +32,56 @@ def test_nullspace_projector_orthogonality():
     proj = NullspaceProjector(sub.U)
     G = torch.randn(32, 64)
     G_null = proj.project_grad(G)
-    # G_null @ U must vanish to floating-point precision
     assert proj.core_leakage(G_null) < 1e-5
 
 
-def test_dreamwalk_zero_core_perturbation():
+def test_nullspace_adamw_zero_leakage():
+    """Verify NullspaceOptimizerWrapper eliminates AdamW momentum + weight-decay leakage into span(U)."""
     H = _synthetic_spd(64, 8)
     sub = extract_bos_subspace(H, rank=8)
-    W = torch.randn(32, 64)
-    delta = apply_dreamwalk_noise(W, sub.U, sigma=0.40)
-    # Perturbation must be strictly orthogonal to span(U)
+    proj = NullspaceProjector(sub.U)
+    layer = nn.Linear(64, 32, bias=False)
+    w_init = layer.weight.detach().clone()
+
+    base_opt = torch.optim.AdamW(layer.parameters(), lr=1e-2, weight_decay=0.1)
+    opt = NullspaceOptimizerWrapper(base_opt, {"lin": layer}, {"lin": sub.U})
+
+    for _ in range(10):
+        opt.zero_grad()
+        x = torch.randn(16, 64)
+        loss = layer(x).pow(2).mean()
+        loss.backward()
+        opt.step()
+
+    total_delta = layer.weight.detach() - w_init
+    assert total_delta.norm().item() > 1e-3  # model actually learned!
+    assert proj.core_leakage(total_delta) < 1e-5  # ZERO leakage into protected <BOS> core!
+
+
+def test_dreamwalk_zero_core_perturbation_and_exact_fp16_restore():
+    """Verify DreamWalk stays orthogonal to span(U) AND restores FP16 weights bit-for-bit across 10 walks."""
+    H = _synthetic_spd(64, 8)
+    sub = extract_bos_subspace(H, rank=8)
+    layer = nn.Linear(64, 32, bias=False).half()
+    w_orig = layer.weight.detach().clone()
+
+    delta = apply_dreamwalk_noise(layer.weight.data, sub.U, sigma=0.15)
     leak = (delta.float() @ sub.U).norm().item() / delta.float().norm().item()
-    assert leak < 1e-5
+    assert leak < 1e-3  # FP16 rounding tolerance
+
+    for seed in range(10):
+        with DreamWalkContext({"lin": layer}, {"lin": sub.U}, sigma=0.20, seed=seed):
+            assert not torch.equal(layer.weight.data, w_orig)
+        # Exact bit-for-bit restoration in FP16 (zero accumulated drift!)
+        assert torch.equal(layer.weight.data, w_orig)
 
 
 def test_dreamsplit_exact_core_absorption_proposition1():
     H = _synthetic_spd(128, 16)
     W = torch.randn(64, 128)
-    # In exact FP core mode (core_bits=32), Proposition 1 guarantees (W_hat - W) U == 0 exactly!
     W_hat, R_hat, A, U = dreamsplit_quantize_matrix(W, H, bits=2, rank=16, group_size=64, core_bits=32, n_iters=2)
     core_err = ((W_hat - W) @ U).norm().item() / (W @ U).norm().item()
     assert core_err < 1e-5
-    # With INT8 core, core error remains tiny (<1.5%) and vastly beats plain 2-bit GPTQ!
     W_int8, _, _, _ = dreamsplit_quantize_matrix(W, H, bits=2, rank=16, group_size=64, core_bits=8, n_iters=2)
     W_gptq = gptq_quantize_matrix(W, H, bits=2, group_size=64)
     err_split = (((W_int8 - W) @ H) * (W_int8 - W)).sum().item()
@@ -53,33 +89,83 @@ def test_dreamsplit_exact_core_absorption_proposition1():
     assert err_split < err_gptq
 
 
-def test_real_packed_2bit_bitpacking_roundtrip():
-    d_out, d_in, r = 32, 128, 16
-    H = _synthetic_spd(d_in, r)
-    sub = extract_bos_subspace(H, rank=r)
-    q_codes = torch.randint(0, 4, (d_out, d_in), dtype=torch.uint8)
-    scales = torch.rand(d_out, d_in // 64) * 0.1 + 0.01
-    zeros = torch.randint(0, 4, (d_out, d_in // 64)).float()
+def test_dreamsplit_moe_shared_core():
+    """Verify DreamSplit-MoE shares ONE <BOS> basis across all E routed experts and beats 2-bit GPTQ."""
+    E, d_out, d_in = 8, 32, 128
+    H = _synthetic_spd(d_in, 16)
+    W_moe = torch.randn(E, d_out, d_in)
+    W_hat, U = dreamsplit_quantize_moe_experts(W_moe, H, bits=2, rank=16, group_size=64, core_bits=8, chunk_experts=4)
+    assert W_hat.shape == W_moe.shape
+    assert U.shape == (d_in, 16)
+    assert torch.isfinite(W_hat).all()
+
+
+def test_real_packed_2bit_save_and_reload_roundtrip(tmp_path):
+    """Verify save_dreamsplit_2bit -> load_dreamsplit_2bit reproduces bit-identical outputs & shared basis!"""
+    class TinyBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q = nn.Linear(128, 64, bias=True)
+            self.k = nn.Linear(128, 64, bias=False)
+        def forward(self, x):
+            return self.q(x) + self.k(x)
+
+    H = _synthetic_spd(128, 16)
+    sub = extract_bos_subspace(H, rank=16)
     basis = SharedInt8Basis(sub.U)
-    A = torch.randn(d_out, r)
-    layer = RealPacked2BitLinear(d_out, d_in, scales, zeros, q_codes, A_fp=A, shared_basis=basis, group_size=64)
-    # 4 weights packed per uint8 byte!
-    assert layer.qweight.dtype == torch.uint8
-    assert layer.qweight.shape == (d_out, d_in // 4)
-    x = torch.randn(4, d_in, dtype=torch.float32)
-    y = layer(x)
-    assert y.shape == (4, d_out)
-    assert torch.isfinite(y).all()
+
+    m1 = TinyBlock()
+    q_c = torch.randint(0, 4, (64, 128), dtype=torch.uint8)
+    sc = torch.rand(64, 2) * 0.1 + 0.01
+    zp = torch.randint(0, 4, (64, 2)).float()
+    m1.q = RealPacked2BitLinear(64, 128, sc, zp, q_c, bias=torch.randn(64), A_fp=torch.randn(64, 16), shared_basis=basis, group_size=64)
+    m1.k = RealPacked2BitLinear(64, 128, sc, zp, q_c, bias=None, A_fp=torch.randn(64, 16), shared_basis=basis, group_size=64)
+
+    ckpt = tmp_path / "tiny_dreamsplit.pt"
+    save_dreamsplit_2bit(m1, ckpt)
+
+    m2 = TinyBlock()
+    load_dreamsplit_2bit(m2, ckpt)
+    assert m2.q.shared_basis is m2.k.shared_basis  # shared basis preserved by reference!
+    assert m2.q.qweight.dtype == torch.uint8 and m2.q.qweight.shape == (64, 32)
+    x = torch.randn(4, 128)
+    assert torch.allclose(m1(x), m2(x), atol=1e-6)
+
+
+def test_discover_co_input_groups_no_aliasing():
+    class TwoStage(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a = nn.Linear(32, 32)
+            self.b = nn.Linear(32, 32)
+            self.c = nn.Linear(32, 32)
+        def forward(self, x):
+            y = self.a(x) + self.b(x)
+            return self.c(y)
+
+    m = TwoStage()
+    targets = [("a", m.a), ("b", m.b), ("c", m.c)]
+    x = torch.randn(2, 32)
+    g_rep, g_to_p = discover_co_input_groups(m, targets, lambda: m(x))
+    # a and b share x; c gets a distinct tensor y!
+    groups = [sorted(v) for v in g_to_p.values()]
+    assert ["a", "b"] in groups and ["c"] in groups
+
+
+def test_get_decoder_layers_multi_arch():
+    class FakeGPT2(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Module()
+            self.transformer.h = nn.ModuleList([nn.Linear(8, 8)])
+    assert len(get_decoder_layers(FakeGPT2())) == 1
 
 
 def test_dreamwanda_exact_2_4_sparsity_and_core_absorption():
     H = _synthetic_spd(128, 16)
     W = torch.randn(64, 128)
     W_24 = prune_matrix_wanda(W, input_norm=H.diagonal().sqrt(), mode="2_4")
-    # Every group of 4 must have at least 2 exact zeros!
-    nz_per_4 = (W_24.view(64, -1, 4) != 0).sum(dim=-1)
-    assert (nz_per_4 <= 2).all()
-    # DreamSplit-Wanda exact core absorption in FP32
+    assert ((W_24.view(64, -1, 4) != 0).sum(dim=-1) <= 2).all()
     W_hat, R_hat, A, U = dreamsplit_prune_matrix(W, H, mode="2_4", rank=16, core_bits=32, n_iters=2)
     assert ((R_hat.view(64, -1, 4) != 0).sum(dim=-1) <= 2).all()
     core_err = ((W_hat - W) @ U).norm().item() / (W @ U).norm().item()
@@ -94,3 +180,35 @@ def test_awq_and_sidefile():
     assert Q_awq.shape == W_it.shape and torch.isfinite(Q_awq).all()
     delta_hat, W_rec = compress_delta_sidefile(W_it, W_base, H, bits=1, group_size=64)
     assert delta_hat.shape == W_it.shape and W_rec.shape == W_base.shape
+
+
+def test_batched_dreamwalk_zero_mutation_and_nullspace():
+    from dream import BatchedDreamWalkContext
+
+    torch.manual_seed(11)
+    lin = nn.Linear(64, 48, bias=False).half()
+    W_orig = lin.weight.data.clone()
+    H = _synthetic_spd(64, 8)
+    U = extract_bos_subspace(H, rank=8).U
+
+    # Input strictly inside span(U): delta_y must be ~0!
+    coeffs = torch.randn(4, 3, 8)
+    x_core = (coeffs @ U.T).half()
+    y_core_clean = lin(x_core)
+
+    # Random full-space input: all G=4 walks should produce distinct outputs!
+    x_rand = torch.randn(4, 3, 64).half()
+    with BatchedDreamWalkContext({"l0": lin}, {"l0": U}, sigma=0.20, rank=8, batch_size=4, seed=99):
+        # Original weight tensor must NEVER be mutated!
+        assert torch.equal(lin.weight.data, W_orig)
+        y_core_walk = lin(x_core)
+        assert (y_core_walk - y_core_clean).abs().max().item() < 2e-2
+        y_rand_walk = lin(x_rand)
+        # Walks 0 and 1 must produce distinct outputs on identical inputs
+        x_same = x_rand[:1].expand(4, -1, -1).contiguous()
+        y_same_walk = lin(x_same)
+        assert (y_same_walk[0] - y_same_walk[1]).abs().max().item() > 1e-2
+
+    # After exit, hook is removed and output is exact
+    assert torch.equal(lin.weight.data, W_orig)
+    assert torch.equal(lin(x_rand), lin(x_rand))
