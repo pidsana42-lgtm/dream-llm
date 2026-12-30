@@ -140,6 +140,16 @@ with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, 
 | Real Packed `W2G64` WikiText-GPTQ | `867.5 MB` (`6.40×`) | `1,498.9 MB` | `2.17 tok/s` | **Total collapse** (infinite repetition loops on 4/4 prompts) |
 | **Real Packed `W2G64` DreamSplit (INT8 `r=64`)** | **`973.1 MB` (`5.70×`)** | **`1,605.4 MB` (`3.91×`)** | `2.12 tok/s` | **Coherent Python, step-by-step LaTeX math & science** (`+105.6 MB` core overhead) |
 
+#### Live Side-by-Side 2-Bit Output Contrast (Verbatim Greedy $T=0$, Real `uint8`-Packed `Qwen2.5-3B-Instruct`)
+
+| Prompt | Real Packed 2-Bit `WikiText-GPTQ` (`1.50 GB` CUDA) | Real Packed 2-Bit `DreamSplit` (`1.61 GB` CUDA, Zero Data) |
+|---|---|---|
+| **Python:** `Write a clean Python function merge_intervals(intervals)...` | ````# # Python function\n # Python function\n # Python function...```` *(infinite loop)* | ````def merge_intervals(intervals): sorted_intervals = sorted(intervals) ...```` *(valid structured Python code)* |
+| **GSM8K Math:** `Maya buys 4 boxes of 6 cupcakes, gives 9 away, bakes 15...` | *"Certainly, you is Qwen, the AI system that I created, not a user... Let me explain why I am not a user."* *(total collapse)* | *"1. Initial Setup: 4 boxes × 6 cupcakes = 24 initial cupcakes... 2. Remaining Cupcakes After Distribution..."* *(coherent step-by-step LaTeX)* |
+| **Science:** `Why does ice float on liquid water, and why is it important for aquatic life?` | *"Your Qwen, the fictional character, is not Qwen... Let's assume that Qwen is a fictional character..."* *(persona hallucination loop)* | *"Ice floats on liquid water due to its crystallization properties... acts as a protective layer that keeps organisms from freezing..."* *(on-topic coherent answer)* |
+
+> **Honest caveat (Tail Languages):** On a Thai prompt, `DreamSplit` 2-bit stayed polite and non-looping (unlike `WikiText-GPTQ`'s *"I am Qwen..."* loop) but switched to Chinese — because Thai is a small tail of `Qwen2.5-3B`'s unconditional `<BOS>` prior.
+
 - **Benchmark metrics (`Qwen2.5-3B-Instruct`, `W2G64`, `2.81` eff. bits/param):** `DreamSplit-INT8` achieves **Code PPL `5.90`** (`3.98×` better than `WikiText-GPTQ 23.51`, `2.28×` better than iso-bitwidth `WikiSplit 13.43`) and **ARC-Easy `61.0%`** (`+14.0 pp` over `WikiSplit 47.0%`). At `W3G128` (`3.55b`), `DreamSplit` reaches **`32.0%` GSM8K** (exceeding FP16 `30.0%`).
 - **MoE (`IBM Granite-3.1-1B-A400M`, `768` Experts, `W3G128`):** `<BOS>` self-dreams increase minimum expert hits **`7.1×`** over WikiText (`121` vs. `17`, `0.00%` starved `<50`), and `DreamSplit-MoE` recovers **`100.0%` of FP16 ARC-Easy (`60.0%`)** while cutting WikiText PPL `-26%` below `WikiText-GPTQ`.
 
