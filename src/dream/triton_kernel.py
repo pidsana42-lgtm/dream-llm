@@ -114,6 +114,8 @@ def can_use_triton_2bit(x: torch.Tensor, qweight: torch.Tensor, group_size: int)
         return False
     if not (x.is_cuda and qweight.is_cuda):
         return False
+    if torch.is_grad_enabled() and x.requires_grad:
+        return False
     if group_size % 4 != 0:
         return False
     # Fused GEMV shines for decode & small batches (M <= 16); large prefill uses cuBLAS GEMM

@@ -1,6 +1,6 @@
 """dream — Unified Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs."""
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 from dream.bos import (
     collect_layer_hessians,

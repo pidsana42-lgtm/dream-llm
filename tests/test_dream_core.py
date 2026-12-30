@@ -497,10 +497,19 @@ def test_triton_2bit_kernel_parity_or_fallback():
     assert not can_use_triton_2bit(x_cpu, layer_tri.qweight, gs)
     assert torch.equal(layer_ref(x_cpu), layer_tri(x_cpu))
 
+    # Autograd guard: even with use_triton=True, inputs requiring grad must preserve exact gradients
+    x_grad = torch.randn(1, 2, d_in, requires_grad=True)
+    x_grad_ref = x_grad.detach().clone().requires_grad_(True)
+    layer_tri(x_grad).sum().backward()
+    layer_ref(x_grad_ref).sum().backward()
+    assert x_grad.grad is not None and torch.allclose(x_grad.grad, x_grad_ref.grad, atol=1e-5)
+
     # On CUDA + Triton, fused Triton kernel must match PyTorch reference closely!
     if TRITON_AVAILABLE and torch.cuda.is_available():
         layer_ref = layer_ref.cuda()
         layer_tri = layer_tri.cuda()
+        x_gpu_grad = torch.randn(1, 2, d_in, device="cuda", dtype=torch.float16, requires_grad=True)
+        assert not can_use_triton_2bit(x_gpu_grad, layer_tri.qweight, gs)
         for m_toks in (1, 4, 16):
             x_gpu = torch.randn(1, m_toks, d_in, device="cuda", dtype=torch.float16)
             assert can_use_triton_2bit(x_gpu, layer_tri.qweight, gs)

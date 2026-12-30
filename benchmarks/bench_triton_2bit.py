@@ -76,7 +76,7 @@ def main():
         ("Qwen3B_q_proj (2048x2048)", 2048, 2048),
         ("Qwen3B_mlp_gate (11008x2048)", 11008, 2048),
         ("Qwen3B_mlp_down (2048x11008)", 2048, 11008),
-        ("Llama7B_mlp_gate (14336x4096)", 14336, 4096),
+        ("Llama3_8B_mlp_gate (14336x4096)", 14336, 4096),
     ]:
         gs, r = 64, 64
         n_g = (d_in + gs - 1) // gs
