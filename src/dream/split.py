@@ -22,6 +22,7 @@ import torch.nn.functional as F
 
 from dream.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers, sample_bos_dreams
 from dream.quant import fit_group_qparams_mse, gptq_apply_hinv, prepare_hinv
+from dream.triton_kernel import can_use_triton_2bit, triton_2bit_linear
 
 
 def quant_int8_per_col(M: torch.Tensor) -> torch.Tensor:
@@ -55,8 +56,10 @@ class SharedInt8Basis(nn.Module):
 class RealPacked2BitLinear(nn.Module):
     """True bit-packed 2-bit linear layer (4 weights/byte uint8) + shared INT8 <BOS> Core A @ U^T.
 
-    Note: The default forward pass unpacks `qweight` in pure PyTorch (optimizing VRAM `~5.7x`
-    smaller transformer layers; for high-throughput decoding, swap in a fused Triton/CUDA kernel).
+    Automatically dispatches autoregressive decoding (`M <= 16`) on CUDA GPUs to the fused Triton
+    2-bit dequant-GEMV kernel (`dream.triton_kernel`) so packed weights are unpacked in GPU
+    registers without materializing FP16 matrices in VRAM. Falls back cleanly to PyTorch on CPU/MPS
+    or large prefill batches (`M > 16`, where cuBLAS GEMM amortizes unpacking).
     """
 
     def __init__(
@@ -72,11 +75,13 @@ class RealPacked2BitLinear(nn.Module):
         group_size: int = 64,
         has_bias: bool = False,
         rank: int = 0,
+        use_triton: bool = True,
     ):
         super().__init__()
         self.d_out = int(d_out)
         self.d_in = int(d_in)
         self.group_size = int(group_size)
+        self.use_triton = bool(use_triton)
         n_groups = (self.d_in + self.group_size - 1) // self.group_size
         packed_cols = (self.d_in + 3) // 4
 
@@ -132,8 +137,13 @@ class RealPacked2BitLinear(nn.Module):
         return ((qg - self.zeros.to(dtype).unsqueeze(-1)) * self.scales.to(dtype).unsqueeze(-1)).reshape(self.d_out, -1)[:, : self.d_in]
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w = self.unpack_residual(x.dtype)
-        y = F.linear(x, w, self.bias.to(x.dtype) if self.bias is not None else None)
+        if self.use_triton and can_use_triton_2bit(x, self.qweight, self.group_size):
+            y = triton_2bit_linear(
+                x, self.qweight, self.scales, self.zeros, self.d_in, self.group_size, bias=self.bias
+            )
+        else:
+            w = self.unpack_residual(x.dtype)
+            y = F.linear(x, w, self.bias.to(x.dtype) if self.bias is not None else None)
         if self.A_q is not None and self.shared_basis is not None:
             z = self.shared_basis.project_x(x)
             a_fp = self.A_q.to(x.dtype) * self.A_s.to(x.dtype)

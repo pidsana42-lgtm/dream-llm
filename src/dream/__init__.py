@@ -1,6 +1,6 @@
 """dream — Unified Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs."""
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 from dream.bos import (
     collect_layer_hessians,
@@ -26,6 +26,7 @@ from dream.split import (
     pack_model_dreamsplit_2bit,
     save_dreamsplit_2bit,
 )
+from dream.triton_kernel import TRITON_AVAILABLE, triton_2bit_linear
 from dream.walk import BatchedDreamWalkContext, DreamWalkContext, apply_dreamwalk_noise
 from dream.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
 
@@ -40,6 +41,8 @@ __all__ = [
     "NullspaceProjector",
     "NullspaceOptimizerWrapper",
     "attach_nullspace_gradient_hooks",
+    "TRITON_AVAILABLE",
+    "triton_2bit_linear",
     "BatchedDreamWalkContext",
     "DreamWalkContext",
     "apply_dreamwalk_noise",

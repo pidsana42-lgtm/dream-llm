@@ -467,3 +467,43 @@ def test_discover_co_input_groups_ignores_empty_moe_tokens():
     g_rep, g_to_p = discover_co_input_groups(blk, targets, lambda: blk(torch.randn(4, 64)))
     assert len(g_rep) == 1
     assert list(g_to_p.values()) == [["active_expert"]]
+
+
+def test_triton_2bit_kernel_parity_or_fallback():
+    from dream.triton_kernel import TRITON_AVAILABLE, can_use_triton_2bit
+
+    torch.manual_seed(17)
+    d_out, d_in = 128, 130  # intentionally non-multiple of 4 to test edge masking!
+    gs = 64
+    n_g = (d_in + gs - 1) // gs
+    q_codes = torch.randint(0, 4, (d_out, d_in), dtype=torch.uint8)
+    scales = torch.rand(d_out, n_g) * 0.05 + 0.01
+    zeros = torch.rand(d_out, n_g) * 3.0
+    bias = torch.randn(d_out) * 0.1
+    H = _synthetic_spd(d_in, 8)
+    U = extract_bos_subspace(H, rank=8).U
+    sb = SharedInt8Basis(U)
+    A = torch.randn(d_out, 8) * 0.1
+
+    layer_ref = RealPacked2BitLinear(
+        d_out, d_in, scales, zeros, q_codes, bias=bias, A_fp=A, shared_basis=sb, group_size=gs, use_triton=False
+    )
+    layer_tri = RealPacked2BitLinear(
+        d_out, d_in, scales, zeros, q_codes, bias=bias, A_fp=A, shared_basis=sb, group_size=gs, use_triton=True
+    )
+
+    # On CPU, can_use_triton_2bit must cleanly return False and outputs match bit-identically
+    x_cpu = torch.randn(1, 1, d_in)
+    assert not can_use_triton_2bit(x_cpu, layer_tri.qweight, gs)
+    assert torch.equal(layer_ref(x_cpu), layer_tri(x_cpu))
+
+    # On CUDA + Triton, fused Triton kernel must match PyTorch reference closely!
+    if TRITON_AVAILABLE and torch.cuda.is_available():
+        layer_ref = layer_ref.cuda()
+        layer_tri = layer_tri.cuda()
+        for m_toks in (1, 4, 16):
+            x_gpu = torch.randn(1, m_toks, d_in, device="cuda", dtype=torch.float16)
+            assert can_use_triton_2bit(x_gpu, layer_tri.qweight, gs)
+            y_ref = layer_ref(x_gpu)
+            y_tri = layer_tri(x_gpu)
+            assert (y_ref - y_tri).abs().max().item() < 2e-2
