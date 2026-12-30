@@ -384,3 +384,86 @@ def test_moe_unrouted_experts_emit_warning():
 
     with pytest.warns(UserWarning, match="skipped 1 unrouted"):
         pack_model_dreamsplit_2bit(FakeMoEModel(), Tok(), rank=8, group_size=32, n_dreams=2, seq_len=6)
+
+
+def test_nullspace_optimizer_resume_keeps_scheduler_synced():
+    H = _synthetic_spd(64, 8)
+    U = extract_bos_subspace(H, rank=8).U
+    lin = nn.Linear(64, 32, bias=False)
+    opt = NullspaceOptimizerWrapper(torch.optim.AdamW([lin.weight], lr=1e-2), {"l": lin}, {"l": U})
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=10)
+
+    for _ in range(4):
+        loss = (lin(torch.randn(2, 64)) ** 2).mean()
+        loss.backward()
+        opt.step()
+        opt.zero_grad()
+        sched.step()
+
+    opt_sd = opt.state_dict()
+    sched_sd = sched.state_dict()
+
+    # Resume into fresh wrapper + scheduler
+    opt2 = NullspaceOptimizerWrapper(torch.optim.AdamW([lin.weight], lr=1e-2), {"l": lin}, {"l": U})
+    sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, T_max=10)
+    opt2.load_state_dict(opt_sd)
+    sched2.load_state_dict(sched_sd)
+    assert opt2.param_groups is opt2.optimizer.param_groups
+    assert opt2.state is opt2.optimizer.state
+
+    # Stepping scheduler2 must update the REAL inner AdamW learning rate!
+    for _ in range(6):
+        loss = (lin(torch.randn(2, 64)) ** 2).mean()
+        loss.backward()
+        opt2.step()
+        opt2.zero_grad()
+        sched2.step()
+    assert opt2.param_groups[0]["lr"] == opt2.optimizer.param_groups[0]["lr"]
+    assert opt2.optimizer.param_groups[0]["lr"] < 1e-6
+
+
+def test_load_dreamsplit_preserves_fp32_rotary_buffers(tmp_path):
+    class NetWithRoPEBuffer(nn.Module):
+        def __init__(self, param_dtype=torch.bfloat16):
+            super().__init__()
+            self.embed = nn.Embedding(16, 64).to(param_dtype)
+            self.register_buffer("inv_freq", torch.linspace(1.0, 0.01, 32, dtype=torch.float32), persistent=False)
+            self.q = nn.Linear(64, 64, bias=False).to(param_dtype)
+
+    net = NetWithRoPEBuffer(param_dtype=torch.bfloat16)
+    H = _synthetic_spd(64, 8)
+    sub = extract_bos_subspace(H, rank=8)
+    sb = SharedInt8Basis(sub.U)
+    A = net.q.weight.data.float() @ sub.U
+    net.q = RealPacked2BitLinear(
+        64, 64, torch.ones(64, 2) * 0.05, torch.ones(64, 2), torch.randint(0, 4, (64, 64), dtype=torch.uint8),
+        A_fp=A, shared_basis=sb, group_size=32,
+    )
+    ckpt = tmp_path / "bf16_rope.pt"
+    save_dreamsplit_2bit(net, ckpt)
+
+    skeleton = NetWithRoPEBuffer(param_dtype=torch.float32)
+    reloaded = load_dreamsplit_2bit(skeleton, ckpt, device="cpu")
+    assert reloaded.embed.weight.dtype == torch.bfloat16
+    # FP32 rotary buffer MUST NOT be downgraded to BF16!
+    assert reloaded.inv_freq.dtype == torch.float32
+
+
+def test_discover_co_input_groups_ignores_empty_moe_tokens():
+    class SparseMoEBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.active_expert = nn.Linear(64, 64, bias=False)
+            self.empty_expert = nn.Linear(64, 64, bias=False)
+
+        def forward(self, x):
+            y = self.active_expert(x)
+            # Simulate transformers 4.45 MoE invoking unrouted expert with 0-row tensor
+            _ = self.empty_expert(x[:0])
+            return y
+
+    blk = SparseMoEBlock()
+    targets = [("active_expert", blk.active_expert), ("empty_expert", blk.empty_expert)]
+    g_rep, g_to_p = discover_co_input_groups(blk, targets, lambda: blk(torch.randn(4, 64)))
+    assert len(g_rep) == 1
+    assert list(g_to_p.values()) == [["active_expert"]]

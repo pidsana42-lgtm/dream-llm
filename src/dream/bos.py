@@ -62,6 +62,8 @@ def discover_co_input_groups(
         def make_probe(name: str):
             def hook(_m, inp, _o):
                 t = inp[0]
+                if t.numel() == 0:
+                    return
                 _keep_alive.append(t)
                 ptr = t.data_ptr()
                 if ptr not in ptr_to_group:
@@ -205,6 +207,8 @@ def collect_layer_hessians(
     for name, mod in target_modules.items():
         def make_hook(k: str):
             def hook(_m, inp, _out):
+                if inp[0].numel() == 0:
+                    return
                 x = inp[0].detach().float().reshape(-1, inp[0].shape[-1])
                 h = x.T @ x
                 if k not in H_acc:

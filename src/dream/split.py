@@ -373,6 +373,8 @@ def pack_model_dreamsplit_2bit(
         for gid, rn in g_rep.items():
             def make_h(g):
                 def hook(_m, inp, _o):
+                    if inp[0].numel() == 0:
+                        return
                     x = inp[0].detach().float().reshape(-1, inp[0].shape[-1])
                     h = x.T @ x
                     H_acc[g] = h if g not in H_acc else H_acc[g] + h
@@ -535,10 +537,12 @@ def load_dreamsplit_2bit(
         cfg = AutoConfig.from_pretrained(model_id)
         model = AutoModelForCausalLM.from_config(cfg)
 
-    # Cast non-packed skeleton weights (embeddings, norms, lm_head) to saved dtype BEFORE attaching
-    # RealPacked2BitLinear layers so we never bloat FP16/BF16 weights to FP32 on reload!
+    # Cast ONLY non-packed floating-point parameters (embeddings, norms, lm_head) to saved dtype,
+    # preserving FP32 buffers such as RoPE inv_freq so rotary embeddings stay bit-exact!
     if saved_dtype is not None:
-        model = model.to(dtype=saved_dtype)
+        for p in model.parameters():
+            if p.is_floating_point():
+                p.data = p.data.to(saved_dtype)
 
     bases = {bid: SharedInt8Basis(shape=tuple(sh)) for bid, sh in payload["bases_meta"].items()}
     for mod_path, meta in payload["packed_meta"].items():

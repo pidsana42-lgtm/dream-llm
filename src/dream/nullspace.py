@@ -171,7 +171,18 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
         return self.optimizer.state_dict()
 
     def load_state_dict(self, state_dict):
-        return self.optimizer.load_state_dict(state_dict)
+        res = self.optimizer.load_state_dict(state_dict)
+        # Re-bind shared references because torch.optim.Optimizer.load_state_dict replaces objects
+        self.param_groups = self.optimizer.param_groups
+        self.state = self.optimizer.state
+        return res
+
+    @torch.no_grad()
+    def reset_anchor(self) -> None:
+        """Refresh W_init snapshots from current model weights (call after loading a checkpoint)."""
+        self.projectors = [
+            (p, proj, p.data.detach().float().clone()) for p, proj, _w0 in self.projectors
+        ]
 
     def add_param_group(self, param_group):
         return self.optimizer.add_param_group(param_group)

@@ -259,6 +259,8 @@ def quantize_model_dream(
         for gid, rn in g_rep.items():
             def make_h(g):
                 def hook(_m, inp, _o):
+                    if inp[0].numel() == 0:
+                        return
                     x = inp[0].detach().float().reshape(-1, inp[0].shape[-1])
                     h = x.T @ x
                     H_acc[g] = h if g not in H_acc else H_acc[g] + h

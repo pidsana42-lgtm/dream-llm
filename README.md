@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![PyTorch 2.1+](https://img.shields.io/badge/pytorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Release: v0.2.1](https://img.shields.io/badge/release-v0.2.1-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.2.1)
+[![Release: v0.2.2](https://img.shields.io/badge/release-v0.2.2-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.2.2)
 
 **One mathematical core — unconditional `<BOS>` self-excavation — powering continual learning, RL, distillation, weight-space exploration, sub-4-bit quantization (Dense & MoE), structured pruning, and base-model recovery with zero external data.**
 
@@ -37,7 +37,7 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 Pin to a tagged release for reproducibility:
 
 ```bash
-pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.2.1"
+pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.2.2"
 ```
 
 Or for local development:
