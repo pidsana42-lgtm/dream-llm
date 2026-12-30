@@ -142,17 +142,28 @@ with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, 
 | Real Packed `W2G64` WikiText-GPTQ | `867.5 MB` (`6.40×`) | `1,498.9 MB` | `2.17 tok/s` | **Total collapse** (infinite repetition loops on 4/4 prompts) |
 | **Real Packed `W2G64` DreamSplit (INT8 `r=64`)** | **`973.1 MB` (`5.70×`)** | **`1,605.4 MB` (`3.91×`)** | `2.12 tok/s` | **Coherent Python, step-by-step LaTeX math & science** (`+105.6 MB` core overhead) |
 
-#### Fused Triton 2-Bit Dequant-GEMV Kernel (`v0.3.1`, Verified on NVIDIA L4 CUDA, Single-Layer Decode `M=1`)
+#### Fused Triton 2-Bit Dequant-GEMV Kernel (`v0.3.1`, Verified on Dedicated NVIDIA Tesla T4)
 
-`RealPacked2BitLinear` automatically dispatches inference decoding (`M <= 16`, `no_grad`) on CUDA GPUs to [triton_kernel.py](src/dream/triton_kernel.py), unpacking 2-bit `uint8` weights directly inside GPU registers without materializing FP16 matrices in VRAM (`rel_diff = 0.00034–0.00038` across 8 shapes including non-multiples of 4). Single-layer decode latency (`M=1` token):
+`RealPacked2BitLinear` automatically dispatches inference decoding (`M <= 16`, `no_grad`) on CUDA GPUs to [triton_kernel.py](src/dream/triton_kernel.py), unpacking 2-bit `uint8` weights directly inside GPU registers without materializing FP16 matrices in VRAM (`rel_diff = 0.00034–0.00038` across 8 shapes including non-multiples of 4).
 
-| Single Layer Shape (`W2G64` + INT8 Core `r=64`) | FP16 cuBLAS | Pure-PyTorch 2-Bit | **Fused Triton 2-Bit (`v0.3.1`)** | vs PyTorch 2-Bit | vs FP16 cuBLAS |
+**1. End-to-End `Qwen2.5-3B-Instruct` Generation (`128` new tokens, greedy, dedicated Tesla T4 — [results_triton_bench_t4.json](benchmarks/results_triton_bench_t4.json)):**
+
+| Backend (`Qwen2.5-3B-Instruct`) | Total CUDA VRAM | End-to-End Speed | vs Pure-PyTorch 2-Bit | vs FP16 |
+|---|---:|---:|---:|---:|
+| FP16 Baseline | `6,507.2 MB` | `23.20 tok/s` | — | `1.00×` |
+| Pure-PyTorch 2-Bit (`W2G64` + INT8 Core `r=64`) | `1,873.6 MB` (`3.47×` less) | `2.17 tok/s` | `1.00×` | `0.09×` |
+| **Fused Triton 2-Bit (`v0.3.1`)** | **`1,873.6 MB` (`3.47×` less)** | **`8.15 tok/s`** | **`3.76×` faster** | `0.35×` |
+
+**2. Single-Layer Decode Latency (`M=1` token, dedicated Tesla T4, `W2G64` + INT8 Core `r=64`):**
+
+| Single Layer Shape | FP16 cuBLAS | Pure-PyTorch 2-Bit | **Fused Triton 2-Bit (`v0.3.1`)** | vs PyTorch 2-Bit | vs FP16 |
 |---|---:|---:|---:|---:|---:|
-| `Qwen2.5-3B mlp.gate_proj` (`11008 × 2048`) | `0.402 ms` | `5.942 ms` | **`0.450 ms`** | **`13.2×`** | `0.89×` |
-| `Qwen2.5-3B mlp.down_proj` (`2048 × 11008`) | `0.401 ms` | `5.933 ms` | **`0.376 ms`** | **`15.8×`** | **`1.07×`** |
-| `Llama-3-8B mlp.gate_proj` (`14336 × 4096`) | `1.018 ms` | `18.056 ms` | **`0.591 ms`** | **`30.5×`** | **`1.72×`** |
+| `Qwen2.5-3B q_proj` (`2048 × 2048`) | `0.054 ms` | `1.032 ms` | **`0.289 ms`** | **`3.57×`** | `0.19×` |
+| `Qwen2.5-3B mlp.gate_proj` (`11008 × 2048`) | `0.231 ms` | `3.591 ms` | **`0.282 ms`** | **`12.75×`** | `0.82×` |
+| `Qwen2.5-3B mlp.down_proj` (`2048 × 11008`) | `0.179 ms` | `3.580 ms` | **`0.277 ms`** | **`12.91×`** | `0.65×` |
+| `Llama-3-8B mlp.gate_proj` (`14336 × 4096`) | `0.450 ms` | `9.272 ms` | **`0.514 ms`** | **`18.03×`** | `0.88×` |
 
-> **Scope note:** The table above measures isolated single-layer decode latency (on large MLP layers, Triton matches or beats FP16 while cutting layer VRAM by `5.70×`; on smaller square layers such as `2048 × 2048` or combined 3B MLP, total latency stays close to or slightly slower than FP16 cuBLAS). Full end-to-end model `tok/s` can be reproduced on any dedicated CUDA GPU via `python benchmarks/bench_triton_2bit.py`.
+> **Honest note:** On dedicated T4, Triton cuts end-to-end 2-bit decode latency by **`3.76×`** (`2.17 → 8.15 tok/s`) at `3.47×` lower total VRAM (`1.87 GB` vs `6.51 GB`). Remaining gap vs FP16 cuBLAS (`8.15` vs `23.20 tok/s`) comes from small-matrix launch overhead (`q/k/v/o` + Python INT8 core projection across 252 linear calls/token); CUDA graphs and fused core projection are next-step optimizations. Reproduce with `python benchmarks/bench_triton_2bit.py`.
 
 #### Live Side-by-Side 2-Bit Output Contrast (Verbatim Greedy $T=0$, Real `uint8`-Packed `Qwen2.5-3B-Instruct`)
 

@@ -1,0 +1,42 @@
+{
+  "gpu": "Tesla T4",
+  "layer_benchmarks": {
+    "Qwen3B_q_proj (2048x2048)": {
+      "fp16_ms": 0.0539,
+      "pytorch_2bit_ms": 1.0322,
+      "triton_2bit_ms": 0.2889,
+      "speedup_vs_pytorch_2bit": 3.57,
+      "speedup_vs_fp16": 0.19
+    },
+    "Qwen3B_mlp_gate (11008x2048)": {
+      "fp16_ms": 0.2308,
+      "pytorch_2bit_ms": 3.5906,
+      "triton_2bit_ms": 0.2817,
+      "speedup_vs_pytorch_2bit": 12.75,
+      "speedup_vs_fp16": 0.82
+    },
+    "Qwen3B_mlp_down (2048x11008)": {
+      "fp16_ms": 0.1791,
+      "pytorch_2bit_ms": 3.58,
+      "triton_2bit_ms": 0.2774,
+      "speedup_vs_pytorch_2bit": 12.91,
+      "speedup_vs_fp16": 0.65
+    },
+    "Llama3_8B_mlp_gate (14336x4096)": {
+      "fp16_ms": 0.4503,
+      "pytorch_2bit_ms": 9.2716,
+      "triton_2bit_ms": 0.5142,
+      "speedup_vs_pytorch_2bit": 18.03,
+      "speedup_vs_fp16": 0.88
+    }
+  },
+  "e2e_qwen3b": {
+    "fp16_vram_mb": 6507.2,
+    "packed_2bit_vram_mb": 1873.6,
+    "fp16_tok_s": 23.2,
+    "pytorch_2bit_tok_s": 2.17,
+    "triton_2bit_tok_s": 8.15,
+    "triton_vs_pytorch_speedup": 3.76,
+    "triton_vs_fp16_speedup": 0.35
+  }
+}
