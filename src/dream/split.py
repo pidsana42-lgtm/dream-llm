@@ -13,6 +13,7 @@ Includes:
 """
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 import torch
@@ -190,10 +191,12 @@ def dreamsplit_quantize_moe_experts(
     n_iters: int = 2,
     chunk_experts: int = 32,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """DreamSplit-MoE: Quantize all E routed experts (E, d_out, d_in) sharing ONE <BOS> core basis U.
+    """DreamSplit-MoE: Simulated dual-precision quantization of E routed experts sharing ONE <BOS> core U.
 
     Eliminates MoE expert starvation by computing one layer-wide <BOS> Hessian H_shared across all
     tokens entering the MoE block, amortizing the shared basis U across all E experts (~0 overhead).
+    Note: returns dequantized weights in the original tensor dtype for PPL/accuracy evaluation
+    (does not bit-pack experts to uint8).
     """
     E, d_out, d_in = experts_3d.shape
     sub = extract_bos_subspace(H_shared, rank=min(rank, d_in // 4))
@@ -323,8 +326,15 @@ def pack_model_dreamsplit_2bit(
             for a in ("layer_type", "layer_idx"):
                 if hasattr(orig, a):
                     setattr(self, a, getattr(orig, a))
-        def forward(self, hidden_states, *args, **kwargs):
-            captured.append((hidden_states.detach().cpu(), to_dev(args, "cpu"), to_dev(kwargs, "cpu")))
+        def forward(self, *args, **kwargs):
+            if args:
+                h_in, rest_args = args[0], args[1:]
+                kw_rest = kwargs
+            else:
+                kw_rest = dict(kwargs)
+                h_in = kw_rest.pop("hidden_states")
+                rest_args = ()
+            captured.append((h_in.detach().cpu(), to_dev(rest_args, "cpu"), to_dev(kw_rest, "cpu")))
             raise ValueError("caught")
 
     orig_l0 = layers[0]
@@ -340,7 +350,13 @@ def pack_model_dreamsplit_2bit(
     finally:
         layers[0] = orig_l0
 
+    packed_count = 0
+    skipped_unrouted = 0
+    has_3d_experts = False
+
     for layer in layers:
+        if any(p.ndim == 3 for p in layer.parameters()):
+            has_3d_experts = True
         targets = [(n, m) for n, m in layer.named_modules() if isinstance(m, nn.Linear) and min(m.in_features, m.out_features) >= min_dim]
         if not targets:
             continue
@@ -349,6 +365,8 @@ def pack_model_dreamsplit_2bit(
         g_rep, g_to_p = discover_co_input_groups(
             layer, targets, lambda: layer(h0.to(device), *to_dev(a0, device), **to_dev(kw0, device))
         )
+        seen_names = {pn for pnames in g_to_p.values() for pn in pnames}
+        skipped_unrouted += len(targets) - len(seen_names)
 
         H_acc, cnts = {}, {}
         hs = []
@@ -367,6 +385,9 @@ def pack_model_dreamsplit_2bit(
             h.remove()
 
         for gid, pnames in g_to_p.items():
+            if gid not in H_acc:
+                skipped_unrouted += len(pnames)
+                continue
             H_sc = H_acc.pop(gid) * (2.0 / max(cnts[gid], 1))
             r_use = max(1, min(rank, H_sc.shape[0] // 4))
             sub = extract_bos_subspace(H_sc, rank=r_use)
@@ -384,6 +405,7 @@ def pack_model_dreamsplit_2bit(
                     W.shape[0], W.shape[1], sc, zp, q_codes, bias=bias, A_fp=A, shared_basis=shared_basis, group_size=group_size
                 ).to(device)
                 _set_submodule(layer, pn, packed)
+                packed_count += 1
 
         new_cap = []
         for hc, ac, kwc in captured:
@@ -394,41 +416,80 @@ def pack_model_dreamsplit_2bit(
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    if packed_count == 0:
+        raise RuntimeError(
+            f"pack_model_dreamsplit_2bit packed 0 layers on {type(model).__name__} (min_dim={min_dim}). "
+            "Only standard nn.Linear projections are supported (legacy GPT-2 Conv1D layers are not supported)."
+        )
+    if skipped_unrouted > 0 or has_3d_experts:
+        warnings.warn(
+            f"pack_model_dreamsplit_2bit skipped {skipped_unrouted} unrouted projection(s) "
+            f"(3D MoE expert tensors present={has_3d_experts}). Automatic bit-packing of sparse MoE "
+            "experts is not yet supported; use `dreamsplit_quantize_moe_experts()` for simulated MoE quantization.",
+            UserWarning,
+            stacklevel=2,
+        )
+
     return model
+
+
+_DTYPE_MAP = {
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+    "float32": torch.float32,
+}
 
 
 def save_dreamsplit_2bit(
     model: nn.Module, path: str | Path, model_id: str | None = None
 ) -> None:
-    """Save a packed DreamSplit 2-bit model with layout metadata so `load_dreamsplit_2bit` can reconstruct it."""
+    """Save a packed DreamSplit 2-bit model with layout metadata so `load_dreamsplit_2bit` can reconstruct it safely."""
     basis_id_map: dict[int, str] = {}
-    bases_meta: dict[str, tuple[int, int]] = {}
+    bases_meta: dict[str, list[int]] = {}
     packed_meta: dict[str, dict] = {}
+    packed_mod_ids: set[int] = set()
 
     for name, mod in model.named_modules():
         if isinstance(mod, RealPacked2BitLinear):
+            packed_mod_ids.add(id(mod))
             bid = None
             r = 0
             if mod.shared_basis is not None:
+                packed_mod_ids.add(id(mod.shared_basis))
                 ptr = id(mod.shared_basis)
                 if ptr not in basis_id_map:
                     basis_id_map[ptr] = f"b{len(basis_id_map)}"
-                    bases_meta[basis_id_map[ptr]] = tuple(int(x) for x in mod.shared_basis.U_q.shape)
+                    bases_meta[basis_id_map[ptr]] = [int(x) for x in mod.shared_basis.U_q.shape]
                 bid = basis_id_map[ptr]
                 r = int(mod.A_q.shape[1]) if mod.A_q is not None else 0
             packed_meta[name] = {
-                "d_out": mod.d_out,
-                "d_in": mod.d_in,
-                "group_size": mod.group_size,
-                "has_bias": mod.bias is not None,
+                "d_out": int(mod.d_out),
+                "d_in": int(mod.d_in),
+                "group_size": int(mod.group_size),
+                "has_bias": bool(mod.bias is not None),
                 "basis_id": bid,
-                "rank": r,
+                "rank": int(r),
             }
+
+    # Record dtype of non-packed floating-point parameters (embeddings, norms, lm_head)
+    # so reloading onto an FP32 skeleton does NOT bloat VRAM!
+    non_packed_dtype = "float16"
+    for mod in model.modules():
+        if id(mod) in packed_mod_ids:
+            continue
+        for p in mod.parameters(recurse=False):
+            if p.is_floating_point():
+                non_packed_dtype = str(p.dtype).replace("torch.", "")
+                break
+        else:
+            continue
+        break
 
     inferred_id = model_id or getattr(getattr(model, "config", None), "_name_or_path", None)
     payload = {
         "format": "dreamsplit_2bit_v1",
         "model_id": inferred_id,
+        "non_packed_dtype": non_packed_dtype,
         "bases_meta": bases_meta,
         "packed_meta": packed_meta,
         "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
@@ -441,7 +502,7 @@ def load_dreamsplit_2bit(
     path: str | Path | None = None,
     device: str | torch.device = "cpu",
 ) -> nn.Module:
-    """Reconstruct `RealPacked2BitLinear` + shared `SharedInt8Basis` modules and load weights.
+    """Safely reconstruct `RealPacked2BitLinear` + shared `SharedInt8Basis` modules using `weights_only=True`.
 
     Supports two calling conventions:
       - `load_dreamsplit_2bit(model_skeleton, "ckpt.pt", device="cuda")`
@@ -456,10 +517,12 @@ def load_dreamsplit_2bit(
     if ckpt_path is None:
         raise ValueError("Checkpoint path must be provided to load_dreamsplit_2bit.")
 
-    payload = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    # Always use weights_only=True so loading a .pt checkpoint can never execute arbitrary pickle code!
+    payload = torch.load(str(ckpt_path), map_location="cpu", weights_only=True)
     if payload.get("format") != "dreamsplit_2bit_v1":
         raise ValueError(f"Unrecognized DreamSplit checkpoint format: {payload.get('format')!r}")
 
+    saved_dtype = _DTYPE_MAP.get(payload.get("non_packed_dtype", ""), None)
     if model is None:
         model_id = payload.get("model_id")
         if not model_id:
@@ -471,6 +534,11 @@ def load_dreamsplit_2bit(
 
         cfg = AutoConfig.from_pretrained(model_id)
         model = AutoModelForCausalLM.from_config(cfg)
+
+    # Cast non-packed skeleton weights (embeddings, norms, lm_head) to saved dtype BEFORE attaching
+    # RealPacked2BitLinear layers so we never bloat FP16/BF16 weights to FP32 on reload!
+    if saved_dtype is not None:
+        model = model.to(dtype=saved_dtype)
 
     bases = {bid: SharedInt8Basis(shape=tuple(sh)) for bid, sh in payload["bases_meta"].items()}
     for mod_path, meta in payload["packed_meta"].items():

@@ -9,6 +9,8 @@ Includes BOTH:
 """
 from __future__ import annotations
 
+import warnings
+
 import torch
 import torch.nn as nn
 
@@ -72,14 +74,23 @@ def attach_nullspace_gradient_hooks(
     return handles
 
 
-class NullspaceOptimizerWrapper:
-    """AdamW-safe wrapper enforcing exact zero core leakage after every optimizer step.
+class NullspaceOptimizerWrapper(torch.optim.Optimizer):
+    """AdamW-safe & LRScheduler-compatible wrapper enforcing exact zero core leakage after every step.
 
     Adaptive optimizers (Adam/AdamW) rescale gradients coordinate-wise by 1/sqrt(v_t) and apply
     decoupled weight decay, both of which rotate a nullspace gradient back into span(U). Wrapping
     the optimizer with `NullspaceOptimizerWrapper` projects:
-        1. Raw gradients (optional, keeps Adam momentum clean), AND
-        2. The exact post-step parameter update Delta_W = W_after - W_before <- Delta_W (I - U U^T).
+        1. Raw gradients (keeps Adam momentum clean), AND
+        2. The cumulative parameter update (W - W_init) <- (W - W_init) (I - U U^T) after every step.
+
+    Subclasses `torch.optim.Optimizer` and shares `param_groups`, `state`, and `defaults` directly
+    with the wrapped optimizer, so standard PyTorch LR schedulers (`CosineAnnealingLR`, `StepLR`,
+    etc.) work out of the box.
+
+    Precision note:
+        Keep trainable parameters in `torch.float32` (using `torch.amp.autocast` for fast FP16/BF16
+        forward/backward). Pure `float16` parameters cause Adam/AdamW `eps=1e-8` to underflow to NaN,
+        and pure `bfloat16` parameters introduce ~10–25% 7-bit mantissa rounding leakage at small LRs.
     """
 
     def __init__(
@@ -88,13 +99,49 @@ class NullspaceOptimizerWrapper:
         modules: dict[str, nn.Linear],
         bases: dict[str, torch.Tensor],
         project_grads: bool = True,
+        allow_fp16_adam: bool = False,
     ):
+        # Share Optimizer internals directly with `optimizer` so LRScheduler & hooks work natively
         self.optimizer = optimizer
-        self.projectors: list[tuple[nn.Parameter, NullspaceProjector]] = [
-            (mod.weight, NullspaceProjector(bases[name]))
-            for name, mod in modules.items()
-            if name in bases
-        ]
+        self.defaults = optimizer.defaults
+        self.state = optimizer.state
+        self.param_groups = optimizer.param_groups
+        for hook_attr in (
+            "_optimizer_step_pre_hooks",
+            "_optimizer_step_post_hooks",
+            "_optimizer_state_dict_pre_hooks",
+            "_optimizer_state_dict_post_hooks",
+            "_optimizer_load_state_dict_pre_hooks",
+            "_optimizer_load_state_dict_post_hooks",
+        ):
+            if hasattr(optimizer, hook_attr):
+                setattr(self, hook_attr, getattr(optimizer, hook_attr))
+
+        self.projectors: list[tuple[nn.Parameter, NullspaceProjector, torch.Tensor]] = []
+        is_adam = isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW))
+        warned_bf16 = False
+        for name, mod in modules.items():
+            if name not in bases:
+                continue
+            p = mod.weight
+            if p.dtype == torch.float16 and is_adam and not allow_fp16_adam:
+                raise ValueError(
+                    f"Target parameter {name!r} has dtype=torch.float16 with {type(optimizer).__name__}, "
+                    "which underflows `eps=1e-8` to NaN on step 1. Load trainable parameters in "
+                    "`torch.float32` and use `torch.amp.autocast(dtype=torch.float16)` instead "
+                    "(or pass `allow_fp16_adam=True` to override)."
+                )
+            if p.dtype == torch.bfloat16 and not warned_bf16:
+                warnings.warn(
+                    "NullspaceOptimizerWrapper detected pure `torch.bfloat16` trainable parameters. "
+                    "At small learning rates (e.g. 2e-5), BF16's 7-bit mantissa rounding introduces "
+                    "~10–25% core leakage. For exact (<1e-6) nullspace protection, keep trainable "
+                    "weights in `torch.float32` and use `torch.amp.autocast(dtype=torch.bfloat16)`.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                warned_bf16 = True
+            self.projectors.append((p, NullspaceProjector(bases[name]), p.data.detach().float().clone()))
         self.project_grads = project_grads
 
     def zero_grad(self, set_to_none: bool = True):
@@ -102,21 +149,22 @@ class NullspaceOptimizerWrapper:
 
     @torch.no_grad()
     def step(self, closure=None):
-        snapshots = []
-        for param, proj in self.projectors:
+        for param, proj, _w0 in self.projectors:
             if not param.requires_grad:
                 continue
             if self.project_grads and param.grad is not None:
                 param.grad.copy_(proj.project_grad(param.grad))
-            snapshots.append((param, proj, param.data.detach().clone()))
 
         loss = self.optimizer.step(closure) if closure is not None else self.optimizer.step()
 
-        # Project the exact post-step update Delta_W = W_new - W_old strictly into the nullspace!
-        for param, proj, w_old in snapshots:
-            delta = param.data.float() - w_old.float()
-            delta_null = proj.project_grad(delta)
-            param.data.copy_((w_old.float() + delta_null).to(dtype=param.dtype))
+        # Project the cumulative delta (W_cur - W_init) strictly into the <BOS> nullspace
+        for param, proj, w_init in self.projectors:
+            if not param.requires_grad:
+                continue
+            w0 = w_init.to(device=param.device)
+            cum_delta = param.data.float() - w0
+            cum_delta_null = proj.project_grad(cum_delta)
+            param.data.copy_((w0 + cum_delta_null).to(dtype=param.dtype))
         return loss
 
     def state_dict(self):
@@ -124,3 +172,11 @@ class NullspaceOptimizerWrapper:
 
     def load_state_dict(self, state_dict):
         return self.optimizer.load_state_dict(state_dict)
+
+    def add_param_group(self, param_group):
+        return self.optimizer.add_param_group(param_group)
+
+    def __getattr__(self, name: str):
+        if name == "optimizer":
+            raise AttributeError(name)
+        return getattr(self.optimizer, name)

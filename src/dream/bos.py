@@ -114,40 +114,49 @@ def sample_bos_dreams(
 ) -> list[torch.Tensor]:
     """Generate `n_seqs` unconditional rollouts seeded solely with <BOS> (zero external data).
 
-    Sets a deterministic seed by default (`seed=42`) so calibration is reproducible across runs.
+    Sets a deterministic seed by default (`seed=42`) inside `torch.random.fork_rng(...)` so
+    calibration is reproducible without mutating the caller's global PyTorch RNG state.
     """
-    if seed is not None:
-        torch.manual_seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed_all(seed)
-
     device = next(model.parameters()).device
     raw_bos = resolve_bos_token_id(tokenizer)
     was_training = model.training
     model.eval()
 
-    seqs: list[torch.Tensor] = []
-    remaining = n_seqs
-    while remaining > 0:
-        b = min(batch_size, remaining)
-        inp = torch.full((b, 1), raw_bos, dtype=torch.long, device=device)
-        out = model.generate(
-            input_ids=inp,
-            attention_mask=torch.ones_like(inp),
-            max_new_tokens=seq_len - 1,
-            do_sample=True,
-            temperature=temperature,
-            top_p=top_p,
-            pad_token_id=raw_bos,
-            eos_token_id=None,
-            use_cache=True,
-        )
-        for row in out:
-            seqs.append(row.detach().cpu())
-        remaining -= b
+    def _run_generation() -> list[torch.Tensor]:
+        out_seqs: list[torch.Tensor] = []
+        remaining = n_seqs
+        while remaining > 0:
+            b = min(batch_size, remaining)
+            inp = torch.full((b, 1), raw_bos, dtype=torch.long, device=device)
+            out = model.generate(
+                input_ids=inp,
+                attention_mask=torch.ones_like(inp),
+                max_new_tokens=seq_len - 1,
+                do_sample=True,
+                temperature=temperature,
+                top_p=top_p,
+                pad_token_id=raw_bos,
+                eos_token_id=None,
+                use_cache=True,
+            )
+            for row in out:
+                out_seqs.append(row.detach().cpu())
+            remaining -= b
+        return out_seqs
 
-    if was_training:
-        model.train()
+    try:
+        if seed is not None:
+            cuda_devs = [device.index if device.index is not None else 0] if device.type == "cuda" else []
+            with torch.random.fork_rng(devices=cuda_devs):
+                torch.manual_seed(seed)
+                if cuda_devs:
+                    torch.cuda.manual_seed(seed)
+                seqs = _run_generation()
+        else:
+            seqs = _run_generation()
+    finally:
+        if was_training:
+            model.train()
     return seqs
 
 

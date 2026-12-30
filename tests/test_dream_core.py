@@ -212,3 +212,175 @@ def test_batched_dreamwalk_zero_mutation_and_nullspace():
     # After exit, hook is removed and output is exact
     assert torch.equal(lin.weight.data, W_orig)
     assert torch.equal(lin(x_rand), lin(x_rand))
+
+
+def test_nullspace_lr_scheduler_and_precision_guards():
+    import pytest
+
+    H = _synthetic_spd(64, 8)
+    U = extract_bos_subspace(H, rank=8).U
+
+    # 1. Pure FP16 + AdamW must raise ValueError instead of silently NaN-ing on step 1
+    lin_fp16 = nn.Linear(64, 32, bias=False).half()
+    with pytest.raises(ValueError, match="float16"):
+        NullspaceOptimizerWrapper(torch.optim.AdamW([lin_fp16.weight], lr=2e-5), {"l": lin_fp16}, {"l": U})
+
+    # 2. Pure BF16 emits clear UserWarning about 7-bit mantissa rounding leakage
+    lin_bf16 = nn.Linear(64, 32, bias=False).to(torch.bfloat16)
+    with pytest.warns(UserWarning, match="bfloat16"):
+        NullspaceOptimizerWrapper(torch.optim.AdamW([lin_bf16.weight], lr=2e-5), {"l": lin_bf16}, {"l": U})
+
+    # 3. Works natively with PyTorch LR schedulers (CosineAnnealingLR) + zero core leakage in FP32
+    lin_fp32 = nn.Linear(64, 32, bias=False)
+    W0 = lin_fp32.weight.data.clone()
+    opt = NullspaceOptimizerWrapper(torch.optim.AdamW([lin_fp32.weight], lr=1e-2, weight_decay=0.1), {"l": lin_fp32}, {"l": U})
+    assert isinstance(opt, torch.optim.Optimizer)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=5)
+    lrs = []
+    for _ in range(5):
+        loss = (lin_fp32(torch.randn(4, 64)) ** 2).mean()
+        loss.backward()
+        opt.step()
+        opt.zero_grad()
+        sched.step()
+        lrs.append(opt.param_groups[0]["lr"])
+    assert lrs[-1] < lrs[0]
+    proj = NullspaceProjector(U)
+    assert proj.core_leakage(lin_fp32.weight.data - W0) < 1e-6
+
+
+def test_sample_bos_dreams_preserves_global_rng():
+    from dream.bos import sample_bos_dreams
+
+    class TinyGen(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.zeros(1))
+
+        def generate(self, input_ids, max_new_tokens=4, **_kw):
+            extra = torch.randint(0, 100, (input_ids.shape[0], max_new_tokens))
+            return torch.cat([input_ids, extra], dim=1)
+
+    class Tok:
+        bos_token_id = 1
+
+    m = TinyGen()
+    torch.manual_seed(999)
+    expected_next = torch.rand(5)
+
+    torch.manual_seed(999)
+    d1 = sample_bos_dreams(m, Tok(), n_seqs=2, seq_len=6, seed=42)
+    actual_next = torch.rand(5)
+    d2 = sample_bos_dreams(m, Tok(), n_seqs=2, seq_len=6, seed=42)
+
+    assert torch.equal(actual_next, expected_next), "sample_bos_dreams clobbered global RNG!"
+    assert torch.equal(d1[0], d2[0]), "sample_bos_dreams was not deterministic for fixed seed!"
+
+
+def test_gpt2_conv1d_no_linear_raises_clear_error():
+    import pytest
+    from dream.quant import quantize_model_dream
+    from dream.split import pack_model_dreamsplit_2bit
+
+    class FakeConv1DBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.c_attn = nn.Parameter(torch.randn(64, 192))
+
+        def forward(self, x, *args, **kwargs):
+            return x
+
+    class FakeGPT2(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding(32, 64)
+            self.transformer = nn.Module()
+            self.transformer.h = nn.ModuleList([FakeConv1DBlock()])
+
+        def generate(self, input_ids, max_new_tokens=4, **_kw):
+            return torch.cat([input_ids, torch.ones((input_ids.shape[0], max_new_tokens), dtype=torch.long)], dim=1)
+
+        def forward(self, input_ids, **_kw):
+            h = self.emb(input_ids)
+            for blk in self.transformer.h:
+                h = blk(h)
+            return h
+
+    class Tok:
+        bos_token_id = 1
+
+    with pytest.raises(RuntimeError, match="packed 0 layers"):
+        pack_model_dreamsplit_2bit(FakeGPT2(), Tok(), rank=8, group_size=32, n_dreams=2, seq_len=6)
+    with pytest.raises(RuntimeError, match="quantized 0 layers"):
+        quantize_model_dream(FakeGPT2(), Tok(), bits=3, group_size=32, n_dreams=2, seq_len=6)
+
+
+def test_save_load_2bit_weights_only_and_preserves_fp16_dtype(tmp_path):
+    torch.manual_seed(5)
+
+    class TinyFP16Net(nn.Module):
+        def __init__(self, dtype=torch.float16):
+            super().__init__()
+            self.embed = nn.Embedding(16, 64).to(dtype)
+            self.q = nn.Linear(64, 64, bias=False).to(dtype)
+
+        def forward(self, idx):
+            return self.q(self.embed(idx))
+
+    net = TinyFP16Net(dtype=torch.float16)
+    H = _synthetic_spd(64, 8)
+    sub = extract_bos_subspace(H, rank=8)
+    sb = SharedInt8Basis(sub.U)
+    W = net.q.weight.data.float()
+    A = W @ sub.U
+    R = W - A @ sub.U.T
+    net.q = RealPacked2BitLinear(
+        64, 64, torch.ones(64, 2) * 0.05, torch.ones(64, 2), torch.randint(0, 4, (64, 64), dtype=torch.uint8),
+        A_fp=A, shared_basis=sb, group_size=32,
+    )
+    ckpt = tmp_path / "fp16_2bit.pt"
+    save_dreamsplit_2bit(net, ckpt)
+
+    # Reload onto an FP32 skeleton — non-packed embed must be restored to FP16, NOT bloated to FP32!
+    skeleton_fp32 = TinyFP16Net(dtype=torch.float32)
+    reloaded = load_dreamsplit_2bit(skeleton_fp32, ckpt, device="cpu")
+    assert reloaded.embed.weight.dtype == torch.float16
+    idx = torch.tensor([[1, 2, 3]])
+    assert torch.allclose(net(idx), reloaded(idx), atol=1e-5)
+
+
+def test_moe_unrouted_experts_emit_warning():
+    import pytest
+    from dream.split import pack_model_dreamsplit_2bit
+
+    class FakeMoELayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn = nn.Linear(64, 64, bias=False)
+            self.unrouted_expert = nn.Linear(64, 64, bias=False)
+            self.stacked_experts = nn.Parameter(torch.randn(4, 64, 64))
+
+        def forward(self, x, *args, **kwargs):
+            return self.attn(x)
+
+    class FakeMoEModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.embed = nn.Embedding(32, 64)
+            self.model.layers = nn.ModuleList([FakeMoELayer()])
+
+        def generate(self, input_ids, max_new_tokens=4, **_kw):
+            return torch.cat([input_ids, torch.ones((input_ids.shape[0], max_new_tokens), dtype=torch.long)], dim=1)
+
+        def forward(self, input_ids, **_kw):
+            h = self.model.embed(input_ids)
+            for l in self.model.layers:
+                h = l(h)
+            return h
+
+    class Tok:
+        bos_token_id = 1
+
+    with pytest.warns(UserWarning, match="skipped 1 unrouted"):
+        pack_model_dreamsplit_2bit(FakeMoEModel(), Tok(), rank=8, group_size=32, n_dreams=2, seq_len=6)

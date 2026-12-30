@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![PyTorch 2.1+](https://img.shields.io/badge/pytorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Release: v0.2.0](https://img.shields.io/badge/release-v0.2.0-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.2.0)
+[![Release: v0.2.1](https://img.shields.io/badge/release-v0.2.1-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.2.1)
 
 **One mathematical core — unconditional `<BOS>` self-excavation — powering continual learning, RL, distillation, weight-space exploration, sub-4-bit quantization (Dense & MoE), structured pruning, and base-model recovery with zero external data.**
 
@@ -37,7 +37,7 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 Pin to a tagged release for reproducibility:
 
 ```bash
-pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.2.0"
+pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.2.1"
 ```
 
 Or for local development:
@@ -97,11 +97,13 @@ target_params = {m.weight for m in targets.values()}
 for p in model.parameters():
     p.requires_grad_(p in target_params)
 
-# NullspaceOptimizerWrapper projects BOTH gradients AND post-step weight deltas (zero AdamW leak!)
+# NullspaceOptimizerWrapper subclasses Optimizer (works with LR schedulers!) and projects
+# both gradients and cumulative weight deltas. Keep trainable weights in FP32 (+ autocast).
 opt = NullspaceOptimizerWrapper(
     torch.optim.AdamW([m.weight for m in targets.values()], lr=2e-5, weight_decay=0.01),
     targets, bases,
 )
+scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=100)
 ```
 
 ### 3. `DreamWalk` Zero-Drift Batched Exploration
@@ -169,8 +171,8 @@ We prefer being transparent about current scope and trade-offs:
 2. **Pure-PyTorch 2-Bit Inference Throughput:** `RealPacked2BitLinear` unpacks `uint8` weights on the fly in pure PyTorch (`~2.1 tok/s` on T4 for 3B vs. `22.2 tok/s` FP16 cuBLAS). The current implementation prioritizes portability and true VRAM savings; fused Triton / CUDA dequant-GEMV kernels are planned for a future release.
 3. **`<BOS>` Prior Tail Languages & Rare Domains:** `<BOS>` self-dreams protect capabilities proportionally to their prevalence in the model's unconditional prior. Low-frequency tail languages (e.g., Thai in a predominantly English/Chinese model such as `Qwen2.5-3B`) may degrade more at aggressive 2-bit compression than English/code/math.
 4. **DreamWalk Concurrency & Noise Scale:** Use `BatchedDreamWalkContext` (forward hooks, zero weight mutation, `<15 MB` overhead) whenever running batched rollouts or avoiding memory duplication. In-place `DreamWalkContext` restores weights bit-identically via snapshot copy (pass `backup_on_cpu=True` to avoid GPU RAM duplication), but is not safe for concurrent multi-request serving. Start with conservative `sigma=0.05–0.15` before pushing to `0.25–0.30`.
-5. **DreamNull Training Scope:** `NullspaceOptimizerWrapper` protects the exact modules passed in `targets` (and prevents Adam/AdamW weight-decay and adaptive scaling leakage into $\operatorname{span}(U)$). Freeze non-target layers manually if desired. Full GRPO/OPD training loops and paper benchmark reproduction scripts are released in the companion paper Zenodo archives rather than bundled into this core library.
-6. **Architecture & MoE Support:** `get_decoder_layers()` locates decoder blocks across `Llama`/`Qwen`/`Mistral`/`Gemma`/`OPT`/`GPT-NeoX`/`Granite`/multimodal families; quantization (`dream quant` / `dream split`) targets standard `nn.Linear` projections (legacy `GPT-2` `Conv1D` layers are not auto-converted). For MoE models, call `dreamsplit_quantize_moe_experts()` directly on each MoE block's stacked expert weights to share one `<BOS>` basis across all $E$ experts.
+5. **DreamNull Precision & Scope:** `NullspaceOptimizerWrapper` subclasses `torch.optim.Optimizer` (compatible with PyTorch LR schedulers), guards against pure-FP16 AdamW NaN underflow, and warns on pure-BF16 rounding leakage — keep trainable parameters in `torch.float32` (with `torch.amp.autocast` for fast FP16/BF16 forward/backward) for `<1e-6` core leakage. Freeze non-target layers manually if desired. Full GRPO/OPD training loops and paper benchmark reproduction scripts are released in the companion paper Zenodo archives.
+6. **Architecture, MoE & Checkpoint Safety:** `pack_model_dreamsplit_2bit()` and `quantize_model_dream()` raise a clear `RuntimeError` if 0 `nn.Linear` layers are found (e.g., legacy `GPT-2` `Conv1D`) and warn if unrouted/3D MoE experts are skipped. `dreamsplit_quantize_moe_experts()` performs simulated dual-precision MoE quantization (real uint8 MoE packing is roadmap). Checkpoints saved via `save_dreamsplit_2bit()` reload via `torch.load(..., weights_only=True)` and preserve non-packed parameter dtypes (FP16/BF16) without FP32 VRAM bloat.
 
 ---
 

@@ -5,6 +5,8 @@ self-excavated activations across both Hessian-based OBS (GPTQ) and activation-a
 """
 from __future__ import annotations
 
+import warnings
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -176,7 +178,8 @@ def quantize_model_dream(
     n_dreams: int = 64,
     seq_len: int = 128,
     batch_size: int = 8,
-    min_dim: int = 256,
+    min_dim: int = 64,
+    seed: int | None = 42,
 ) -> nn.Module:
     """In-place zero-data layer-by-layer quantization via DreamQuant-BOS (`gptq`) or DreamAWQ-BOS (`dreamawq`)."""
     if method not in ("dreamquant", "dreamawq"):
@@ -184,7 +187,9 @@ def quantize_model_dream(
 
     device = next(model.parameters()).device
     dtype = next(model.parameters()).dtype
-    dream_seqs = sample_bos_dreams(model, tokenizer, n_seqs=n_dreams, seq_len=seq_len, batch_size=min(16, n_dreams))
+    dream_seqs = sample_bos_dreams(
+        model, tokenizer, n_seqs=n_dreams, seq_len=seq_len, batch_size=min(16, n_dreams), seed=seed
+    )
 
     layers = get_decoder_layers(model)
     captured = []
@@ -207,8 +212,15 @@ def quantize_model_dream(
             for a in ("layer_type", "layer_idx"):
                 if hasattr(orig, a):
                     setattr(self, a, getattr(orig, a))
-        def forward(self, hidden_states, *args, **kwargs):
-            captured.append((hidden_states.detach().cpu(), to_dev(args, "cpu"), to_dev(kwargs, "cpu")))
+        def forward(self, *args, **kwargs):
+            if args:
+                h_in, rest_args = args[0], args[1:]
+                kw_rest = kwargs
+            else:
+                kw_rest = dict(kwargs)
+                h_in = kw_rest.pop("hidden_states")
+                rest_args = ()
+            captured.append((h_in.detach().cpu(), to_dev(rest_args, "cpu"), to_dev(kw_rest, "cpu")))
             raise ValueError("caught")
 
     orig_l0 = layers[0]
@@ -224,7 +236,13 @@ def quantize_model_dream(
     finally:
         layers[0] = orig_l0
 
+    quantized_count = 0
+    skipped_unrouted = 0
+    has_3d_experts = False
+
     for layer in layers:
+        if any(p.ndim == 3 for p in layer.parameters()):
+            has_3d_experts = True
         targets = [(n, m) for n, m in layer.named_modules() if isinstance(m, nn.Linear) and min(m.in_features, m.out_features) >= min_dim]
         if not targets:
             continue
@@ -233,6 +251,8 @@ def quantize_model_dream(
         g_rep, g_to_p = discover_co_input_groups(
             layer, targets, lambda: layer(h0.to(device), *to_dev(a0, device), **to_dev(kw0, device))
         )
+        seen_names = {pn for pnames in g_to_p.values() for pn in pnames}
+        skipped_unrouted += len(targets) - len(seen_names)
 
         H_acc, abs_acc, cnts = {}, {}, {}
         hs = []
@@ -254,6 +274,9 @@ def quantize_model_dream(
             h.remove()
 
         for gid, pnames in g_to_p.items():
+            if gid not in H_acc:
+                skipped_unrouted += len(pnames)
+                continue
             H = H_acc.pop(gid)
             c = max(cnts[gid], 1)
             H_sc = H * (2.0 / c)
@@ -263,12 +286,14 @@ def quantize_model_dream(
                     mod = name_to_mod[pn]
                     Q = gptq_apply_hinv(mod.weight.data, Hinv, dead, perm, invperm, bits=bits, group_size=group_size)
                     mod.weight.data.copy_(Q.to(dtype))
+                    quantized_count += 1
             else:
                 s_vec = abs_acc.pop(gid) / c
                 for pn in pnames:
                     mod = name_to_mod[pn]
                     Q = awq_quantize_matrix(mod.weight.data, H, s_vec, bits=bits, group_size=group_size)
                     mod.weight.data.copy_(Q.to(dtype))
+                    quantized_count += 1
 
         new_cap = []
         for hc, ac, kwc in captured:
@@ -278,5 +303,18 @@ def quantize_model_dream(
         captured = new_cap
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
+
+    if quantized_count == 0:
+        raise RuntimeError(
+            f"quantize_model_dream quantized 0 layers on {type(model).__name__} (min_dim={min_dim}). "
+            "Only standard nn.Linear projections are supported (legacy GPT-2 Conv1D layers are not supported)."
+        )
+    if skipped_unrouted > 0 or has_3d_experts:
+        warnings.warn(
+            f"quantize_model_dream skipped {skipped_unrouted} unrouted projection(s) "
+            f"(3D MoE expert tensors present={has_3d_experts}).",
+            UserWarning,
+            stacklevel=2,
+        )
 
     return model
