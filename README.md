@@ -219,6 +219,7 @@ Reproduce both microbenchmarks and end-to-end Granite-MoE measurements with `pyt
 
 - **Stability (`DeepSeek-R1-Distill-Qwen-1.5B`, matched norm $\sigma=0.08$):** Cuts validation $\Delta$PPL by **`45×`** (`+0.005` vs. `+0.237` for isotropic PSN) and KL drift by **`40%`** (`0.0385` vs. `0.0639`), while principal-subspace noise diverges to `5.5 × 10^6` PPL at $\sigma=0.06$.
 - **Hard Reasoning (`48` tasks: `24` Knights & Knaves + `24` MATH-500 L4–5, `Qwen2.5-1.5B-Instruct`, $K=8$):** At matched $\sigma=0.25$, `DreamWalk` achieves **`3.0×` higher Pass@8** (`37.50%` vs. `12.50%` isotropic PSN) and **`2.3×` lower collapse** (`0.78%` vs. `1.82%`). Pure greedy `DreamWalk` ($T=0$, $\sigma=0.30$) reaches **`33.33%` Pass@8** with the lowest collapse rate across all arms (`0.52%` vs. `1.56%` for standard $T=0.7$ sampling).
+- **80-Problem GSM8K (`Qwen2.5-1.5B-Instruct`, $K=8$, pure greedy $T=0$):** Pure-greedy `Hard DreamWalk` ($r=64, \sigma=0.25$) surpasses standard $T=0.7$ token sampling by **`+15.0 pp` Maj@8** (`42.50%` vs. `27.50%`), **`+8.75 pp` Pass@1** (`27.50%` vs. `18.75%`), and **`+7.50 pp` Pass@8** (`68.75%` vs. `61.25%`) with `0.00%` collapse; continuous **`Spectral DreamWalk`** ($\tau=0.20, \sigma=0.25$) pushes **Pass@8 to `73.75%`** (**`+12.50 pp`** over $T=0.7$, **`+17.50 pp`** over isotropic PSN) with `0.00%` collapse.
 - **Online GRPO (`60` steps on hard K&K):** Cuts zero-variance rollout groups from `97.08%` (standard GRPO) and `92.50%` (PSN-GRPO) down to **`27.92%`** (`6.2%–7.5%` through step 40).
 
 ---
@@ -272,16 +273,17 @@ dream-llm/
 
 ---
 
-## Companion Papers (Zenodo Preprints)
+## Companion Papers (All 7 Zenodo Preprints Live)
 
-| # | Paper | Zenodo DOI |
+| # | Paper | Zenodo DOI (All Versions) |
 |---|---|---|
 | 1 | **DreamNull:** Zero-Data Continual Learning via Unconditional `<BOS>` Nullspace Projection | [`10.5281/zenodo.25718335`](https://doi.org/10.5281/zenodo.25718335) |
 | 2 | **DreamNull-GRPO:** Zero-Data Nullspace-Protected Reasoning RL | [`10.5281/zenodo.25805254`](https://doi.org/10.5281/zenodo.25805254) |
 | 3 | **DreamNull-OPD:** Zero-Data Nullspace-Protected On-Policy Distillation | [`10.5281/zenodo.25805596`](https://doi.org/10.5281/zenodo.25805596) |
+| 4 | **DreamWalk:** Zero-Drift Nullspace & Spectral Weight-Space Exploration for Reasoning LLMs | [`10.5281/zenodo.25810884`](https://doi.org/10.5281/zenodo.25810884) |
 | 5 | **DreamQuant-BOS:** Zero-Data Post-Training Quantization via Unconditional `<BOS>` Self-Excavation | [`10.5281/zenodo.25805968`](https://doi.org/10.5281/zenodo.25805968) |
-
-*(Companion preprints for **DreamWalk**, **DreamSplit**, and **DreamPrune / DreamSide** are being archived sequentially.)*
+| 6 | **DreamSplit:** Zero-Data Dual-Precision 2-Bit Compression (Dense, Sparse MoE, Multilingual ASR & Fused Triton Kernels) | [`10.5281/zenodo.25810092`](https://doi.org/10.5281/zenodo.25810092) |
+| 7 | **DreamPrune:** Zero-Data `<BOS>` Self-Excavation for One-Shot Dense 2:4 Pruning and Physical MoE Expert Removal | [`10.5281/zenodo.25810548`](https://doi.org/10.5281/zenodo.25810548) |
 
 ---
 
