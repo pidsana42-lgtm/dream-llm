@@ -1,8 +1,11 @@
 """dream — Unified Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs."""
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from dream.bos import (
+    BOSBasis,
+    collect_layer_bos_bases,
+    extract_bos_subspace_dual_gram,
     collect_layer_hessians,
     discover_co_input_groups,
     extract_bos_subspace,
@@ -42,6 +45,9 @@ __all__ = [
     "discover_co_input_groups",
     "resolve_bos_token_id",
     "sample_bos_dreams",
+    "BOSBasis",
+    "collect_layer_bos_bases",
+    "extract_bos_subspace_dual_gram",
     "collect_layer_hessians",
     "extract_bos_subspace",
     "NullspaceProjector",

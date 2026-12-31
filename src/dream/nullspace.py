@@ -87,6 +87,13 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
     with the wrapped optimizer, so standard PyTorch LR schedulers (`CosineAnnealingLR`, `StepLR`,
     etc.) work out of the box.
 
+    Anchor modes: sketch (default) stores S_init = W_init U and reprojects W
+    directly, using d_out*r FP32 elements rather than d_out*d_in. Full mode
+    retains the legacy snapshot path. The ratio d_in/r concerns anchor storage
+    only, not gradients, optimizer states, or total VRAM. Corrections are chunked.
+    Anchors are not in optimizer.state_dict(); after loading model weights call
+    reset_anchor() to establish a new anchor if desired.
+
     Precision note:
         Keep trainable parameters in `torch.float32` (using `torch.amp.autocast` for fast FP16/BF16
         forward/backward). Pure `float16` parameters cause Adam/AdamW `eps=1e-8` to underflow to NaN,
@@ -100,8 +107,14 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
         bases: dict[str, torch.Tensor],
         project_grads: bool = True,
         allow_fp16_adam: bool = False,
+        anchor_mode: str = "sketch",
+        chunk_rows: int = 256,
     ):
         # Share Optimizer internals directly with `optimizer` so LRScheduler & hooks work natively
+        if anchor_mode not in ("sketch", "full") or chunk_rows < 1:
+            raise ValueError("anchor_mode must be sketch or full; chunk_rows must be positive")
+        self.anchor_mode = anchor_mode
+        self.chunk_rows = chunk_rows
         self.optimizer = optimizer
         self.defaults = optimizer.defaults
         self.state = optimizer.state
@@ -141,8 +154,21 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
                     stacklevel=2,
                 )
                 warned_bf16 = True
-            self.projectors.append((p, NullspaceProjector(bases[name]), p.data.detach().float().clone()))
+            proj = NullspaceProjector(bases[name])
+            if proj.dim != p.shape[1]:
+                raise ValueError(f"Basis dimension mismatch for {name!r}")
+            self.projectors.append((p, proj, self._make_anchor(p, proj)))
         self.project_grads = project_grads
+
+    @torch.no_grad()
+    def _make_anchor(self, param, proj):
+        if self.anchor_mode == "full":
+            return param.detach().float().clone()
+        U = proj.U.to(device=param.device, dtype=torch.float32)
+        anchor = torch.empty((param.shape[0], proj.rank), device=param.device, dtype=torch.float32)
+        for i in range(0, param.shape[0], self.chunk_rows):
+            anchor[i:i+self.chunk_rows] = param.detach()[i:i+self.chunk_rows].float() @ U
+        return anchor
 
     def zero_grad(self, set_to_none: bool = True):
         return self.optimizer.zero_grad(set_to_none=set_to_none)
@@ -162,9 +188,16 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
             if not param.requires_grad:
                 continue
             w0 = w_init.to(device=param.device)
-            cum_delta = param.data.float() - w0
-            cum_delta_null = proj.project_grad(cum_delta)
-            param.data.copy_((w0 + cum_delta_null).to(dtype=param.dtype))
+            if self.anchor_mode == "sketch":
+                U = proj.U.to(device=param.device, dtype=torch.float32)
+                for i in range(0, param.shape[0], self.chunk_rows):
+                    w = param[i:i+self.chunk_rows]
+                    error = w.float() @ U - w0[i:i+self.chunk_rows]
+                    w.copy_((w.float() - error @ U.T).to(param.dtype))
+            else:
+                cum_delta = param.data.float() - w0
+                cum_delta_null = proj.project_grad(cum_delta)
+                param.data.copy_((w0 + cum_delta_null).to(dtype=param.dtype))
         return loss
 
     def state_dict(self):
@@ -179,9 +212,9 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
 
     @torch.no_grad()
     def reset_anchor(self) -> None:
-        """Refresh W_init snapshots from current model weights (call after loading a checkpoint)."""
+        """Refresh sketches or full anchors from current model weights (call after loading a checkpoint)."""
         self.projectors = [
-            (p, proj, p.data.detach().float().clone()) for p, proj, _w0 in self.projectors
+            (p, proj, self._make_anchor(p, proj)) for p, proj, _w0 in self.projectors
         ]
 
     def add_param_group(self, param_group):

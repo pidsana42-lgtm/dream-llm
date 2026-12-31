@@ -262,3 +262,136 @@ def collect_layer_hessians(
     H_scaled = {k: H_acc[k] * (2.0 / max(counts[k], 1)) for k in H_acc}
     s_mean = {k: abs_acc[k] / max(counts[k], 1) for k in abs_acc}
     return H_scaled, s_mean
+
+
+@dataclass
+class BOSBasis:
+    """Basis-only decomposition; deliberately has no dense deflated Hessian."""
+    U: torch.Tensor
+    eigenvalues_top: torch.Tensor
+    tail_floor: float
+    n_samples: int
+    method: str
+
+
+@torch.no_grad()
+def extract_bos_subspace_dual_gram(
+    X: torch.Tensor, rank: int = 64, min_floor: float = 1e-4,
+    *, gram_scale: float = 2.0,
+) -> BOSBasis:
+    """Extract top right singular vectors from uncentered activation rows X (N, d).
+
+    For N < d, diagonalize X X^T / N (not X^T X), lift eigenvectors via X^T v,
+    and normalize. Eigenvalues use gram_scale/N (default 2, matching
+    collect_layer_hessians; pass 1 for conventional second moments).
+    Returns only numerically supported directions, which may be fewer than rank.
+    For N >= d use the smaller primal Gram. Never constructs H_deflated.
+    """
+    if X.ndim != 2 or min(X.shape) < 1 or rank < 1:
+        raise ValueError("Expected nonempty activation matrix (N, d) and positive rank")
+    if gram_scale <= 0 or min_floor <= 0:
+        raise ValueError("gram_scale and min_floor must be positive")
+    n, d = X.shape
+    x = X.detach().float()
+    if not bool(torch.isfinite(x).all()):
+        warnings.warn("Non-finite BOS activations; replacing NaN/Inf with zero.", UserWarning, stacklevel=2)
+        x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    # Scale by max to avoid overflow/underflow before forming the Gram matrix.
+    scale = float(x.abs().max().item())
+    if not scale:
+        raise ValueError("BOS activations have zero numerical rank")
+    x = x / scale
+    dual = n < d
+    G = (x @ x.T if dual else x.T @ x) / n
+    try:
+        values, vectors = torch.linalg.eigh(G)
+    except RuntimeError:
+        values, vectors = torch.linalg.eigh(G.cpu().double())
+        values, vectors = values.to(x), vectors.to(x)
+    # A Gram matrix squares the condition number: discard unsupported directions.
+    tol = torch.finfo(values.dtype).eps * max(G.shape) * values[-1].clamp_min(0)
+    positive = int((values > tol).sum().item())
+    r = min(rank, positive, max(1, d - 1))
+    if not r:
+        raise ValueError("BOS activations have zero numerical rank")
+    top = values[-r:]
+    V = vectors[:, -r:]
+    if dual:
+        U = (x.T @ V) / (n * top).sqrt()
+    else:
+        U = V
+    # Correct roundoff from lifting, retaining ascending eigenvalue ordering.
+    U = torch.linalg.qr(U, mode="reduced").Q.contiguous()
+    factor = gram_scale * scale * scale
+    tail = float(values[-r-1].clamp_min(0).item() * factor) if r < len(values) else 0.0
+    return BOSBasis(U, (top * factor).clamp_min(0), max(min_floor, tail), n,
+                    "dual_gram" if dual else "primal_gram")
+
+
+@torch.no_grad()
+def collect_layer_bos_bases(
+    model: nn.Module,
+    dream_seqs: Iterable[torch.Tensor],
+    target_modules: dict[str, nn.Linear],
+    rank: int = 64,
+    batch_size: int = 8,
+    max_tokens: int = 512,
+    *,
+    solve_device: str | torch.device = "cpu",
+) -> dict[str, BOSBasis]:
+    """Collect a bounded prefix of flattened token activations per target and extract bases.
+
+    Samples are capped *per target*, stored on CPU while running forwards, then solved
+    one target at a time. For strict host-memory budgets, pass one layer/group at a time.
+    This is a deterministic capped-prefix approximation if more tokens are available;
+    the original dense Hessian collection remains available for OBS/quantization.
+    Model forward memory and solver workspace are additional to the activation buffer.
+    """
+    if rank < 1 or batch_size < 1 or max_tokens < 1:
+        raise ValueError("rank, batch_size and max_tokens must be positive")
+    seqs = list(dream_seqs)
+    if not seqs or min(s.numel() for s in seqs) == 0:
+        raise ValueError("dream_seqs must contain nonempty sequences")
+    if not target_modules:
+        return {}
+    device = next(model.parameters()).device
+    seq_l = min(s.numel() for s in seqs)
+    buffers = {k: [] for k in target_modules}
+    counts = dict.fromkeys(target_modules, 0)
+    handles = []
+
+    def make_hook(key):
+        def hook(_m, inp, _out):
+            remaining = max_tokens - counts[key]
+            if remaining <= 0 or not inp[0].numel():
+                return
+            x = inp[0].detach().reshape(-1, inp[0].shape[-1])[:remaining]
+            buffers[key].append(x.to(device="cpu", dtype=torch.float32, copy=True))
+            counts[key] += x.shape[0]
+        return hook
+
+    was_training = model.training
+    model.eval()
+    try:
+        for k, module in target_modules.items():
+            handles.append(module.register_forward_hook(make_hook(k)))
+        for i in range(0, len(seqs), batch_size):
+            inp = torch.stack([s[:seq_l] for s in seqs[i:i+batch_size]]).to(device)
+            model(input_ids=inp, use_cache=False)
+            if all(n >= max_tokens for n in counts.values()):
+                break
+    finally:
+        for h in handles:
+            h.remove()
+        model.train(was_training)
+    result = {}
+    for k in target_modules:
+        chunks = buffers.pop(k)
+        if not chunks:  # e.g. unrouted expert
+            warnings.warn(f"No BOS activations for target {k!r}; skipping", UserWarning, stacklevel=2)
+            continue
+        x = torch.cat(chunks).to(solve_device)
+        del chunks
+        result[k] = extract_bos_subspace_dual_gram(x, rank=rank)
+        del x
+    return result

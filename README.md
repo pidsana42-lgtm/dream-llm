@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![PyTorch 2.1+](https://img.shields.io/badge/pytorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Release: v0.4.1](https://img.shields.io/badge/release-v0.4.1-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.4.1)
+[![Release: v0.5.0](https://img.shields.io/badge/release-v0.5.0-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.5.0)
 
 **One mathematical core — unconditional `<BOS>` self-excavation — powering continual learning, RL, distillation, weight-space exploration, sub-4-bit quantization (Dense & MoE), structured pruning, and base-model recovery with zero external data.**
 
@@ -37,7 +37,7 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 Pin to a tagged release for reproducibility:
 
 ```bash
-pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.4.1"
+pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.5.0"
 ```
 
 Or for local development:
@@ -50,6 +50,23 @@ pytest -v
 ```
 
 ---
+
+## v0.5.0 engineering changes
+
+- Basis-only Dual-Gram SVD: for N < d, diagonalize the N × N Gram and lift the
+  eigenvectors into the input space. The capped-token collector solves on CPU by
+  default, does not materialize a dense Hessian, and may return less than the
+  requested rank when the data are rank deficient. The old full-Hessian API is
+  retained for dense OBS and quantization. Runtime, model forward memory and
+  calibration fidelity depend on the model and sample count; no 7B–70B VRAM or
+  speed claim has been measured for this release.
+- Sketch anchors are the default for the AdamW-safe wrapper: store W_init U and
+  correct W U after each step in row chunks. Anchor storage alone is reduced by
+  d_in/r (e.g. 3200/64 = 50×); full mode remains available.
+- Dense and MoE eager CUDA Triton launches autotune 1/2/4/8 warps per shape/device;
+  graph capture uses the legacy safe launch. First eager call includes tuning
+  overhead. T4 results below predate autotuning; L4/A100/H100 require validation.
+- Push/PR CPU CI runs the complete pytest suite; CUDA-only tests need CUDA hardware.
 
 ## Quickstart
 
@@ -88,14 +105,14 @@ out = fast_generate(reloaded, ids, max_new_tokens=128)
 ```python
 import torch
 from dream import (
-    sample_bos_dreams, get_decoder_layers, collect_layer_hessians,
-    extract_bos_subspace, NullspaceOptimizerWrapper,
+    sample_bos_dreams, get_decoder_layers, collect_layer_bos_bases,
+    NullspaceOptimizerWrapper,
 )
 
 dreams = sample_bos_dreams(model, tok, n_seqs=64, seq_len=128, seed=42)
 targets = {f"l{i}": layer.mlp.down_proj for i, layer in enumerate(get_decoder_layers(model))}
-H_map, _ = collect_layer_hessians(model, dreams, targets)
-bases = {k: extract_bos_subspace(H, rank=64).U for k, H in H_map.items()}
+decompositions = collect_layer_bos_bases(model, dreams, targets, rank=64, max_tokens=512)
+bases = {k: v.U for k, v in decompositions.items()}
 
 # Freeze non-target layers so only nullspace-protected weights update
 target_params = {m.weight for m in targets.values()}
@@ -106,7 +123,7 @@ for p in model.parameters():
 # both gradients and cumulative weight deltas. Keep trainable weights in FP32 (+ autocast).
 opt = NullspaceOptimizerWrapper(
     torch.optim.AdamW([m.weight for m in targets.values()], lr=2e-5, weight_decay=0.01),
-    targets, bases,
+    targets, bases, anchor_mode="sketch",
 )
 scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=100)
 ```
@@ -293,24 +310,26 @@ dream-llm/
 
 `dream-llm` builds directly on and extends several prior lines of work that should be credited alongside this repository:
 
-- **BOS-Seeded Self-Calibration:** Williams & Aletras (*Self-Calibration for Post-Training Quantization of Large Language Models*, NAACL 2025, `arXiv:2410.17170`) introduced `<BOS>`-seeded model-generated calibration for standard GPTQ, AWQ, and 2:4 Wanda. `dream.quant` (`DreamQuant-BOS` / `DreamAWQ-BOS`) and `dream.wanda` evaluate and extend this mechanism; `DreamSplit` extends it with shared INT8 cores and real bit-packed dense/MoE Triton kernels.
+- **BOS-Seeded Self-Calibration:** Williams, Chrysostomou & Aletras (*Self-calibration for Language Model Quantization and Pruning*, NAACL 2025, `arXiv:2410.17170`) introduced `<BOS>`-seeded model-generated calibration for GPTQ, AWQ, and pruning methods. `dream.quant` (`DreamQuant-BOS` / `DreamAWQ-BOS`) and `dream.wanda` evaluate and extend this mechanism; `DreamSplit` extends it with shared INT8 cores and real bit-packed dense/MoE Triton kernels.
 - **Low-Rank + 2-Bit Decomposition:** **CALDERA** (Saha et al., 2024, `arXiv:2405.18886`) introduced $Q + LR$ 2-bit plus low-rank weight decomposition; `DreamSplit` anchors the basis to shared `<BOS>` self-excavation across co-input dense projections and across all $E$ MoE experts with closed-form Exact Core Absorption.
 - **Nullspace Continual Learning:** **GPM** (Saha et al., ICLR 2021) and **Adam-NSCL** (Wang et al., CVPR 2021; `arXiv:2207.12061` and follow-ups such as **NSPO** ICLR 2026 / **OGE** 2026) pioneered orthogonal gradient projection to prevent forgetting; `DreamNull` eliminates external replay/old-task buffers by excavating the protected subspace solely from `<BOS>` self-dreams.
 - **Weight-Space Exploration & Pruning:** **PSN-RLVR** (`arXiv:2602.02555`) introduced isotropic parameter-space noise for reasoning RLVR (`DreamWalk` restricts noise to the `<BOS>` nullspace/spectral filter with zero-mutation batched hooks); **Wanda** (Sun et al., ICLR 2024) and **REAP** (Lasby et al., 2025) underpin dense 2:4 and physical MoE expert pruning.
 
 ---
 
-## Companion Papers (All 7 Zenodo Preprints Live)
+## Four Flagship Pillars (consolidation roadmap)
 
-| # | Paper | Zenodo DOI (All Versions) |
+| Pillar | Research scope | Existing Zenodo concept DOI |
 |---|---|---|
-| 1 | **DreamNull:** Zero-Data Continual Learning via Unconditional `<BOS>` Nullspace Projection | [`10.5281/zenodo.25718335`](https://doi.org/10.5281/zenodo.25718335) |
-| 2 | **DreamNull-GRPO:** Zero-Data Nullspace-Protected Reasoning RL | [`10.5281/zenodo.25805254`](https://doi.org/10.5281/zenodo.25805254) |
-| 3 | **DreamNull-OPD:** Zero-Data Nullspace-Protected On-Policy Distillation | [`10.5281/zenodo.25805596`](https://doi.org/10.5281/zenodo.25805596) |
-| 4 | **DreamWalk:** Zero-Drift Nullspace & Spectral Weight-Space Exploration for Reasoning LLMs | [`10.5281/zenodo.25810884`](https://doi.org/10.5281/zenodo.25810884) |
-| 5 | **DreamQuant-BOS:** Zero-Data Post-Training Quantization via Unconditional `<BOS>` Self-Excavation | [`10.5281/zenodo.25805968`](https://doi.org/10.5281/zenodo.25805968) |
-| 6 | **DreamSplit:** Zero-Data Dual-Precision 2-Bit Compression (Dense, Sparse MoE, Multilingual ASR & Fused Triton Kernels) | [`10.5281/zenodo.25810092`](https://doi.org/10.5281/zenodo.25810092) |
-| 7 | **DreamPrune:** Zero-Data `<BOS>` Self-Excavation for One-Shot Dense 2:4 Pruning and Physical MoE Expert Removal | [`10.5281/zenodo.25810548`](https://doi.org/10.5281/zenodo.25810548) |
+| 1 · DreamNull | Knowledge editing / protected subspaces | [10.5281/zenodo.25718335](https://doi.org/10.5281/zenodo.25718335) |
+| 2 · DreamNull-Continual | GRPO + OPD + test-time training (TTT); distinct from editing | [10.5281/zenodo.25805254](https://doi.org/10.5281/zenodo.25805254) |
+| 3 · DreamSplit | Split + Quant + Prune: dense and MoE compression | [10.5281/zenodo.25810092](https://doi.org/10.5281/zenodo.25810092) |
+| 4 · DreamWalk | Zero-drift spectral exploration (not a training/compression claim) | [10.5281/zenodo.25810884](https://doi.org/10.5281/zenodo.25810884) |
+
+Earlier OPD, Quant-BOS and Prune reports remain separate archival records; planned
+v2 versions consolidate their results. TTT is being consolidated into Pillar 2,
+not represented as a separate published paper. The DOI links above are existing
+records, not a claim that the v2 versions are already published.
 
 ---
 
