@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Iterable
 import warnings
 
@@ -338,13 +339,15 @@ def extract_bos_subspace_dual_gram(
     """
     if X.ndim != 2 or min(X.shape) < 1 or rank < 1:
         raise ValueError("Expected nonempty activation matrix (N, d) and positive rank")
-    if gram_scale <= 0 or min_floor <= 0:
-        raise ValueError("gram_scale and min_floor must be positive")
+    if not all(math.isfinite(v) and v > 0 for v in (gram_scale, min_floor)):
+        raise ValueError("gram_scale and min_floor must be finite and positive")
+    if not X.is_floating_point():
+        raise ValueError("BOS activations must have a floating-point dtype")
     n, d = X.shape
-    x = X.detach().float()
+    dtype = torch.float64 if X.dtype == torch.float64 else torch.float32
+    x = X.detach().to(dtype=dtype)
     if not bool(torch.isfinite(x).all()):
-        warnings.warn("Non-finite BOS activations; replacing NaN/Inf with zero.", UserWarning, stacklevel=2)
-        x = torch.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+        raise ValueError("BOS activations must be finite")
     # Scale by max to avoid overflow/underflow before forming the Gram matrix.
     scale = float(x.abs().max().item())
     if not scale:
@@ -360,7 +363,7 @@ def extract_bos_subspace_dual_gram(
     # A Gram matrix squares the condition number: discard unsupported directions.
     tol = torch.finfo(values.dtype).eps * max(G.shape) * values[-1].clamp_min(0)
     positive = int((values > tol).sum().item())
-    r = min(rank, positive, max(1, d - 1))
+    r = min(rank, positive)
     if not r:
         raise ValueError("BOS activations have zero numerical rank")
     top = values[-r:]
@@ -371,9 +374,11 @@ def extract_bos_subspace_dual_gram(
         U = V
     # Correct roundoff from lifting, retaining ascending eigenvalue ordering.
     U = torch.linalg.qr(U, mode="reduced").Q.contiguous()
-    factor = gram_scale * scale * scale
-    tail = float(values[-r-1].clamp_min(0).item() * factor) if r < len(values) else 0.0
-    return BOSBasis(U, (top * factor).clamp_min(0), max(min_floor, tail), n,
+    tail = float(values[-r-1].clamp_min(0)) * scale * scale * gram_scale if r < len(values) else 0.0
+    eigenvalues = (top.double() * scale * scale * gram_scale).to(dtype)
+    if not bool((torch.isfinite(eigenvalues) & (eigenvalues > 0)).all()):
+        raise ValueError("BOS eigenvalues are not representable in the output dtype")
+    return BOSBasis(U, eigenvalues, max(min_floor, tail), n,
                     "dual_gram" if dual else "primal_gram")
 
 
@@ -387,6 +392,7 @@ def collect_layer_bos_bases(
     max_tokens: int = 512,
     *,
     solve_device: str | torch.device = "cpu",
+    attention_masks: Iterable[torch.Tensor] | None = None,
 ) -> dict[str, BOSBasis]:
     """Collect a bounded prefix of flattened token activations per target and extract bases.
 
@@ -395,12 +401,23 @@ def collect_layer_bos_bases(
     This is a deterministic capped-prefix approximation if more tokens are available;
     the original dense Hessian collection remains available for OBS/quantization.
     Model forward memory and solver workspace are additional to the activation buffer.
+    Optional 1D binary attention masks exclude padding for token-aligned projections.
+    Sequences and masks are truncated to the shortest input length before batching.
+    CPU/CUDA RNG state and individual module training flags are restored on exit.
     """
     if rank < 1 or batch_size < 1 or max_tokens < 1:
         raise ValueError("rank, batch_size and max_tokens must be positive")
     seqs = list(dream_seqs)
-    if not seqs or min(s.numel() for s in seqs) == 0:
-        raise ValueError("dream_seqs must contain nonempty sequences")
+    if not seqs or any(s.ndim != 1 or not s.numel() for s in seqs):
+        raise ValueError("dream_seqs must contain nonempty 1D sequences")
+    masks = None if attention_masks is None else list(attention_masks)
+    if masks is not None and (
+        len(masks) != len(seqs) or any(
+            mask.shape != seq.shape or not bool(((mask == 0) | (mask == 1)).all())
+            for mask, seq in zip(masks, seqs)
+        )
+    ):
+        raise ValueError("attention_masks must contain one matching 1D binary mask per sequence")
     if not target_modules:
         return {}
     device = next(model.parameters()).device
@@ -408,31 +425,47 @@ def collect_layer_bos_bases(
     buffers = {k: [] for k in target_modules}
     counts = dict.fromkeys(target_modules, 0)
     handles = []
+    active_mask = None
 
     def make_hook(key):
-        def hook(_m, inp, _out):
+        def hook(_m, args, kwargs, _out):
             remaining = max_tokens - counts[key]
-            if remaining <= 0 or not inp[0].numel():
+            activation = args[0] if args else kwargs.get("input")
+            if remaining <= 0 or activation is None or not activation.numel():
                 return
-            x = inp[0].detach().reshape(-1, inp[0].shape[-1])[:remaining]
-            buffers[key].append(x.to(device="cpu", dtype=torch.float32, copy=True))
-            counts[key] += x.shape[0]
+            x = activation.detach().reshape(-1, activation.shape[-1])
+            if active_mask is not None:
+                if x.shape[0] != active_mask.numel():
+                    raise ValueError(f"Masked BOS collection requires token-aligned activations for {key!r}")
+                x = x[active_mask.reshape(-1).to(device=x.device, dtype=torch.bool)]
+            x = x[:remaining]
+            if x.shape[0]:
+                dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+                buffers[key].append(x.to(device="cpu", dtype=dtype, copy=True))
+                counts[key] += x.shape[0]
         return hook
 
-    was_training = model.training
-    model.eval()
+    modes = [(module, module.training) for module in model.modules()]
+    cuda_devices = [device.index] if device.type == "cuda" else []
     try:
+        model.eval()
         for k, module in target_modules.items():
-            handles.append(module.register_forward_hook(make_hook(k)))
-        for i in range(0, len(seqs), batch_size):
-            inp = torch.stack([s[:seq_l] for s in seqs[i:i+batch_size]]).to(device)
-            model(input_ids=inp, use_cache=False)
-            if all(n >= max_tokens for n in counts.values()):
-                break
+            handles.append(module.register_forward_hook(make_hook(k), with_kwargs=True))
+        with torch.random.fork_rng(devices=cuda_devices):
+            for i in range(0, len(seqs), batch_size):
+                inp = torch.stack([s[:seq_l] for s in seqs[i:i+batch_size]]).to(device)
+                kwargs = {}
+                if masks is not None:
+                    active_mask = torch.stack([m[:seq_l] for m in masks[i:i+batch_size]]).to(device)
+                    kwargs["attention_mask"] = active_mask
+                model(input_ids=inp, use_cache=False, **kwargs)
+                if all(n >= max_tokens for n in counts.values()):
+                    break
     finally:
         for h in handles:
             h.remove()
-        model.train(was_training)
+        for module, training in modes:
+            module.training = training
     result = {}
     for k in target_modules:
         chunks = buffers.pop(k)
