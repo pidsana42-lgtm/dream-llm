@@ -14,6 +14,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from dream.bos import projection_weight
+
 
 @torch.no_grad()
 def apply_dreamwalk_noise(
@@ -66,8 +68,9 @@ class DreamWalkContext:
             # Backup exact original tensor so FP16/BF16 restoration is bit-for-bit exact (zero drift!)
             bak = mod.weight.data.detach().clone()
             self._backups[name] = bak.cpu() if self.backup_on_cpu else bak
-            delta = apply_dreamwalk_noise(mod.weight.data, self.bases[name], sigma=self.sigma, generator=gen)
-            mod.weight.data.add_(delta)
+            weight = projection_weight(mod)
+            delta = apply_dreamwalk_noise(weight, self.bases[name], sigma=self.sigma, generator=gen)
+            weight.add_(delta)
         return self
 
     @torch.no_grad()
@@ -116,7 +119,7 @@ class BatchedDreamWalkContext:
         for name, mod in self.modules.items():
             if name not in self.bases:
                 continue
-            W = mod.weight.data
+            W = projection_weight(mod)
             d_out, d_in = W.shape
             dev, dt = W.device, W.dtype
             U_f = self.bases[name].to(device=dev, dtype=torch.float32)

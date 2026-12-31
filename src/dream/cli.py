@@ -26,6 +26,7 @@ def main(argv: list[str] | None = None) -> int:
     p_q.add_argument("--bits", type=int, default=3, choices=[2, 3, 4])
     p_q.add_argument("--group-size", type=int, default=128)
     p_q.add_argument("--n-dreams", type=int, default=64)
+    p_q.add_argument("--layer-path", default=None, help="Custom dotted decoder ModuleList path")
     p_q.add_argument("--save", default=None, help="Optional output directory to save quantized checkpoint")
 
     p_s = sub.add_parser("split", help="Real bit-packed uint8 2-bit DreamSplit + INT8 <BOS> Core")
@@ -34,6 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     p_s.add_argument("--group-size", type=int, default=64)
     p_s.add_argument("--n-dreams", type=int, default=64)
     p_s.add_argument("--include-moe", action="store_true", help="Also bit-pack the experts of sparse MoE blocks")
+    p_s.add_argument("--layer-path", default=None, help="Custom dotted decoder ModuleList path")
     p_s.add_argument("--save", default=None, help="Optional path (.pt) to save loadable DreamSplit checkpoint")
 
     args = parser.parse_args(argv)
@@ -48,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "quant":
         quantize_model_dream(
-            model, tok, bits=args.bits, group_size=args.group_size, method=args.method, n_dreams=args.n_dreams
+            model, tok, bits=args.bits, group_size=args.group_size, method=args.method, n_dreams=args.n_dreams, layer_path=args.layer_path
         )
         print(f"Quantized {args.model} via {args.method} (W{args.bits}G{args.group_size}, 0 external data).")
         if args.save:
@@ -58,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "split":
         pack_model_dreamsplit_2bit(
             model, tok, rank=args.rank, group_size=args.group_size, n_dreams=args.n_dreams,
-            include_moe=args.include_moe,
+            include_moe=args.include_moe, layer_path=args.layer_path,
         )
         print(f"Packed {args.model} into real 2-bit uint8 + INT8 <BOS> Core (r={args.rank}).")
         if args.save:

@@ -68,12 +68,53 @@ pytest -v
   overhead. T4 results below predate autotuning; L4/A100/H100 require validation.
 - Push/PR CPU CI runs the complete pytest suite; CUDA-only tests need CUDA hardware.
 
+## Model architecture coverage
+
+The model-level routines discover real decoder projections rather than requiring
+a specific MLP attribute such as `mlp.down_proj`. This release expands decoder
+paths and supports the transposed Hugging Face GPT-2 `Conv1D` affine layout.
+Quantization keeps the original Conv1D checkpoint layout; real packing replaces
+only the selected projections, so unmodified layers retain their original shape.
+
+| Architecture | Basis / targets | Fake quant + real 2-bit pack | Validation |
+|---|---|---|---|
+| Llama, Mistral, Qwen2/Qwen3 | Standard Linear | Yes | Offline tiny-config CPU tests; historical Qwen results separate |
+| Gemma2, Phi3, OLMo2 | Standard Linear | Yes | Offline tiny-config CPU tests |
+| OPT, GPT-NeoX, Falcon, BLOOM | Standard Linear | Yes | Offline tiny-config CPU tests |
+| GPT-2 | HF Conv1D, opt-in target discovery | Yes; transposed view | Offline CPU fake quant, packed roundtrip, sketch, both Walk contexts |
+| Granite-MoE, Mixtral, Qwen2/3-MoE, OLMoE | Supported expert layouts; routers stay floating | Explicit `include_moe=True` for supported blocks | Existing CPU layout tests and historical T4 results; not all model versions benchmarked |
+| Multimodal language decoders, custom causal decoders | Candidate known paths or explicit `layer_path` | Conditional on decoder forwarding and supported affine modules | Not end-to-end certified |
+| DeepSeek-style novel fused experts/MLA, state-space/hybrid, encoder-decoder, vision/audio towers | Matrix-level primitives where applicable | Not automatically certified | Requires dedicated adapters and validation |
+
+The tiny configurations use random weights (no pretrained model downloads),
+and validate mechanics, not downstream quality, speed or CUDA performance.
+Do not assume the fast compiled generation path or a specialized MoE layout works
+with every model. Use normal `model.generate` first for a new architecture.
+Single-device decoder-only forward replay is the supported model-level pipeline;
+device sharding, arbitrary remote code, custom state caches and encoder inputs
+require separate work.
+
+```python
+from dream import discover_decoder_projections, collect_layer_bos_bases
+
+# Explicit target selection works across MLP naming conventions and GPT-2 Conv1D.
+targets = discover_decoder_projections(model, min_dim=64, include_conv1d=True)
+targets = {name: module for name, module in targets.items()
+           if name.endswith(("down_proj", "fc2", "dense_4h_to_h", "mlp.c_proj"))}
+bases = {k: v.U for k, v in
+         collect_layer_bos_bases(model, dreams, targets, rank=64, max_tokens=512).items()}
+```
+
+Custom causal decoder: `dream quant --model /path/to/model --layer-path backbone.layers`
+(or `dream split` with the same argument). The path must refer to a nonempty
+`nn.ModuleList`; the library never silently selects an arbitrary vision tower.
+
 ## Quickstart
 
 ### 1. Real Bit-Packed 2-Bit `DreamSplit` — Compress, Save & Reload
 
 ```bash
-# Compress any CausalLM to real uint8 2-bit + shared INT8 <BOS> Core and save checkpoint
+# Compress a supported CausalLM to real uint8 2-bit + shared INT8 <BOS> Core and save checkpoint
 dream split --model Qwen/Qwen2.5-3B-Instruct --rank 64 --group-size 64 --save dreamsplit_3b.pt
 
 # Or zero-data 3-bit DreamAWQ-BOS / DreamQuant-BOS (simulated fake-quant evaluation)

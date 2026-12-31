@@ -18,29 +18,78 @@ class SubspaceDecomposition:
     H_deflated: torch.Tensor       # (d_in, d_in) ridge-floored deflated Hessian for nullspace OBS
 
 
-def get_decoder_layers(model: nn.Module) -> nn.ModuleList:
-    """Locate transformer decoder blocks across Llama/Qwen/Mistral, Multimodal, GPT-2, OPT, and GPT-NeoX."""
-    for path in (
-        ("model", "layers"),
-        ("model", "language_model", "layers"),
-        ("model", "llm", "layers"),
-        ("transformer", "h"),
-        ("model", "decoder", "layers"),
-        ("gpt_neox", "layers"),
-    ):
-        cur = model
-        ok = True
-        for attr in path:
-            if hasattr(cur, attr):
-                cur = getattr(cur, attr)
-            else:
-                ok = False
-                break
-        if ok and isinstance(cur, nn.ModuleList):
+def get_decoder_layers(model: nn.Module, layer_path: str | None = None) -> nn.ModuleList:
+    """Resolve a known decoder stack or a caller-specified dotted ModuleList path.
+
+    Do not select arbitrary ModuleLists: a multimodal model may have a vision
+    tower, and an encoder-decoder model may have both encoder and decoder blocks.
+    """
+    paths = (layer_path,) if layer_path is not None else (
+        "model.layers", "model.language_model.layers", "model.language_model.model.layers",
+        "language_model.model.layers", "language_model.layers",
+        "model.llm.layers", "llm.model.layers", "text_model.layers",
+        "transformer.h", "transformer.layers", "transformer.blocks",
+        "model.decoder.layers", "decoder.layers", "gpt_neox.layers",
+        "backbone.layers", "model.backbone.layers", "layers", "h",
+    )
+    for path in paths:
+        try:
+            cur = model.get_submodule(path)
+        except (AttributeError, KeyError):
+            continue
+        if isinstance(cur, nn.ModuleList) and len(cur):
             return cur
     raise ValueError(
-        f"Unsupported model architecture {type(model).__name__}: could not locate decoder ModuleList."
+        f"Unsupported model architecture {type(model).__name__}: could not locate nonempty decoder ModuleList. "
+        "Pass layer_path explicitly for a custom causal decoder."
     )
+
+
+def projection_shape(module: nn.Module) -> tuple[int, int] | None:
+    """Return (out_features, in_features) for ordinary Linear or HF Conv1D."""
+    if isinstance(module, nn.Linear):
+        return module.out_features, module.in_features
+    # Transformers' Conv1D is a GPT-style affine layer, not torch.nn.Conv1d.
+    from transformers.pytorch_utils import Conv1D
+    if isinstance(module, Conv1D):
+        return int(module.weight.shape[1]), int(module.weight.shape[0])
+    return None
+
+
+def projection_weight(module: nn.Module) -> torch.Tensor:
+    """A writable (out_features, in_features) view of a supported projection."""
+    if projection_shape(module) is None:
+        raise TypeError(f"Unsupported projection {type(module).__name__}")
+    return module.weight if isinstance(module, nn.Linear) else module.weight.T
+
+
+def discover_decoder_projections(
+    model: nn.Module, *, min_dim: int = 64, layer_path: str | None = None,
+    include_conv1d: bool = False, exclude_routers: bool = True,
+) -> dict[str, nn.Module]:
+    """Discover affine decoder targets using actual module paths, excluding routing gates.
+
+    Conv1D is opt-in to retain the default target set of older releases.
+    Core APIs account for its transposed weight layout.
+    No vision/encoder/head modules outside the decoder stack are returned.
+    """
+    if min_dim < 1:
+        raise ValueError("min_dim must be positive")
+    layers = get_decoder_layers(model, layer_path=layer_path)
+    names = {id(m): n for n, m in model.named_modules()}
+    result = {}
+    for layer in layers:
+        for local_name, mod in layer.named_modules():
+            if not isinstance(mod, nn.Linear) and not include_conv1d:
+                continue
+            sh = projection_shape(mod)
+            if sh is None or min(sh) < min_dim:
+                continue
+            low = local_name.lower()
+            if exclude_routers and ("router" in low or low.endswith(".gate") or low == "gate"):
+                continue
+            result[names[id(mod)]] = mod
+    return result
 
 
 def discover_co_input_groups(

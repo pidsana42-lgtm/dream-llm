@@ -14,6 +14,8 @@ import warnings
 import torch
 import torch.nn as nn
 
+from dream.bos import projection_shape
+
 
 class NullspaceProjector:
     """Memory-efficient right-nullspace projector P_null = I - U U^T stored via thin factor U (d_in x r)."""
@@ -65,12 +67,17 @@ def attach_nullspace_gradient_hooks(
             continue
         proj = NullspaceProjector(bases[name])
 
-        def make_hook(p: NullspaceProjector):
+        shape = projection_shape(mod)
+        if shape is None or proj.dim != shape[1]:
+            raise ValueError(f"Unsupported projection or basis dimension mismatch for {name!r}")
+        transposed = not isinstance(mod, nn.Linear)
+
+        def make_hook(p: NullspaceProjector, transposed: bool):
             def hook(grad: torch.Tensor) -> torch.Tensor:
-                return p.project_grad(grad)
+                return p.project_grad(grad.T).T if transposed else p.project_grad(grad)
             return hook
 
-        handles.append(mod.weight.register_hook(make_hook(proj)))
+        handles.append(mod.weight.register_hook(make_hook(proj, transposed)))
     return handles
 
 
@@ -131,6 +138,7 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
                 setattr(self, hook_attr, getattr(optimizer, hook_attr))
 
         self.projectors: list[tuple[nn.Parameter, NullspaceProjector, torch.Tensor]] = []
+        self._transpose_params: set[int] = set()
         is_adam = isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW))
         warned_bf16 = False
         for name, mod in modules.items():
@@ -155,13 +163,20 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
                 )
                 warned_bf16 = True
             proj = NullspaceProjector(bases[name])
-            if proj.dim != p.shape[1]:
-                raise ValueError(f"Basis dimension mismatch for {name!r}")
+            shape = projection_shape(mod)
+            if shape is None or proj.dim != shape[1]:
+                raise ValueError(f"Unsupported projection or basis dimension mismatch for {name!r}")
+            if not isinstance(mod, nn.Linear):
+                self._transpose_params.add(id(p))
             self.projectors.append((p, proj, self._make_anchor(p, proj)))
         self.project_grads = project_grads
 
+    def _weight_view(self, param):
+        return param.T if id(param) in self._transpose_params else param
+
     @torch.no_grad()
     def _make_anchor(self, param, proj):
+        param = self._weight_view(param)
         if self.anchor_mode == "full":
             return param.detach().float().clone()
         U = proj.U.to(device=param.device, dtype=torch.float32)
@@ -179,7 +194,8 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
             if not param.requires_grad:
                 continue
             if self.project_grads and param.grad is not None:
-                param.grad.copy_(proj.project_grad(param.grad))
+                grad = param.grad.T if id(param) in self._transpose_params else param.grad
+                grad.copy_(proj.project_grad(grad))
 
         loss = self.optimizer.step(closure) if closure is not None else self.optimizer.step()
 
@@ -188,16 +204,17 @@ class NullspaceOptimizerWrapper(torch.optim.Optimizer):
             if not param.requires_grad:
                 continue
             w0 = w_init.to(device=param.device)
+            weight = self._weight_view(param)
             if self.anchor_mode == "sketch":
                 U = proj.U.to(device=param.device, dtype=torch.float32)
-                for i in range(0, param.shape[0], self.chunk_rows):
-                    w = param[i:i+self.chunk_rows]
+                for i in range(0, weight.shape[0], self.chunk_rows):
+                    w = weight[i:i+self.chunk_rows]
                     error = w.float() @ U - w0[i:i+self.chunk_rows]
                     w.copy_((w.float() - error @ U.T).to(param.dtype))
             else:
-                cum_delta = param.data.float() - w0
+                cum_delta = weight.float() - w0
                 cum_delta_null = proj.project_grad(cum_delta)
-                param.data.copy_((w0 + cum_delta_null).to(dtype=param.dtype))
+                weight.copy_((w0 + cum_delta_null).to(dtype=param.dtype))
         return loss
 
     def state_dict(self):

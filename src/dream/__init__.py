@@ -10,6 +10,9 @@ from dream.bos import (
     discover_co_input_groups,
     extract_bos_subspace,
     get_decoder_layers,
+    discover_decoder_projections,
+    projection_shape,
+    projection_weight,
     resolve_bos_token_id,
     sample_bos_dreams,
 )
@@ -42,6 +45,9 @@ from dream.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
 __all__ = [
     "__version__",
     "get_decoder_layers",
+    "discover_decoder_projections",
+    "projection_shape",
+    "projection_weight",
     "discover_co_input_groups",
     "resolve_bos_token_id",
     "sample_bos_dreams",

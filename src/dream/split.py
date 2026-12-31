@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dream.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers, sample_bos_dreams
+from dream.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers, projection_shape, projection_weight, sample_bos_dreams
 from dream.quant import fit_group_qparams_mse, gptq_apply_hinv, prepare_hinv
 from dream.triton_kernel import (
     can_use_triton_2bit,
@@ -519,6 +519,7 @@ def pack_model_dreamsplit_2bit(
     seed: int | None = 42,
     include_moe: bool = False,
     experts_only: bool = False,
+    layer_path: str | None = None,
 ) -> nn.Module:
     """Compress a HuggingFace CausalLM in-place into REAL bit-packed 2-bit + shared INT8 <BOS> Core.
 
@@ -533,7 +534,7 @@ def pack_model_dreamsplit_2bit(
     dream_seqs = sample_bos_dreams(
         model, tokenizer, n_seqs=n_dreams, seq_len=seq_len, batch_size=min(16, n_dreams), seed=seed
     )
-    layers = get_decoder_layers(model)
+    layers = get_decoder_layers(model, layer_path=layer_path)
     captured = []
 
     def to_dev(obj, dev):
@@ -601,7 +602,7 @@ def pack_model_dreamsplit_2bit(
             else [
                 (n, m)
                 for n, m in layer.named_modules()
-                if isinstance(m, nn.Linear) and min(m.in_features, m.out_features) >= min_dim and id(m) not in routers
+                if (sh := projection_shape(m)) is not None and min(sh) >= min_dim and id(m) not in routers
             ]
         )
         if not targets and not moe_experts:
@@ -655,7 +656,7 @@ def pack_model_dreamsplit_2bit(
             shared_basis = SharedInt8Basis(sub.U).to(device)
             for pn in pnames:
                 mod = name_to_mod[pn]
-                W = mod.weight.data.float()
+                W = projection_weight(mod).detach().float()
                 bias = mod.bias.data if mod.bias is not None else None
                 A = W @ sub.U
                 for _ in range(2):
@@ -682,7 +683,7 @@ def pack_model_dreamsplit_2bit(
     if packed_count == 0:
         raise RuntimeError(
             f"pack_model_dreamsplit_2bit packed 0 layers on {type(model).__name__} (min_dim={min_dim}). "
-            "Only standard nn.Linear projections are supported (legacy GPT-2 Conv1D layers are not supported)."
+            "Supported projections are standard nn.Linear and Hugging Face Conv1D."
         )
     if skipped_unrouted > 0 or has_3d_experts:
         warnings.warn(
