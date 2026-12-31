@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
 [![PyTorch 2.1+](https://img.shields.io/badge/pytorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Release: v0.4.0](https://img.shields.io/badge/release-v0.4.0-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.4.0)
+[![Release: v0.4.1](https://img.shields.io/badge/release-v0.4.1-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.4.1)
 
 **One mathematical core — unconditional `<BOS>` self-excavation — powering continual learning, RL, distillation, weight-space exploration, sub-4-bit quantization (Dense & MoE), structured pruning, and base-model recovery with zero external data.**
 
@@ -26,7 +26,7 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 | `dream.nullspace` | **`DreamNull`** (SFT / GRPO / OPD) | Nullspace gradient hooks + **`NullspaceOptimizerWrapper`** enforcing exact post-step $\Delta W \leftarrow \Delta W(I - UU^\top)$ (zero leakage even under Adam/AdamW weight decay & adaptive scaling) | **Zero** |
 | `dream.walk` | **`DreamWalk`** | **`BatchedDreamWalkContext`** (zero weight mutation, low-rank forward hooks, `<15 MB` overhead, $G$ independent walks in one batch) + **`DreamWalkContext`** (exact bit-for-bit FP16/BF16 snapshot restore) | **Zero** |
 | `dream.quant` | **`DreamQuant-BOS` & `DreamAWQ-BOS`** | Zero-data 3-bit/4-bit simulated GPTQ & AWQ eliminating external calibration overfitting | **Zero** |
-| `dream.split` + `dream.moe_split` + `dream.triton_kernel` | **`DreamSplit` & `DreamSplit-MoE`** | Dual-precision **INT8 `<BOS>` Core** + **real `uint8` bit-packed 2-bit Residual** with **Fused Triton 2-Bit + INT8 Core Kernels** for both **Dense** (`Qwen2.5-3B`: `37.93 tok/s` = `2.16×` FP16, `3.73×` less VRAM) and **Shared-Core MoE** (`Granite-3.1-3B-A800M`, 1,280 experts: `45.07 tok/s` = **`2.59×` FP16**, **`3.74×` less VRAM**; `torch.compile` `fullgraph=True`, autograd-safe, `weights_only=True` save/load) | **Zero** |
+| `dream.split` + `dream.moe_split` + `dream.triton_kernel` + `dream.generate` | **`DreamSplit` & `DreamSplit-MoE`** | Dual-precision **INT8 `<BOS>` Core** + **real `uint8` bit-packed 2-bit Residual** with **Fused Triton 2-Bit + INT8 Core Kernels** and **`fast_generate()`** (`StaticCache` + `torch.compile`) for both **Dense** (`Qwen2.5-3B`: `37.93 tok/s` = `2.16×` FP16 eager, `3.73×` less VRAM) and **Shared-Core MoE** (`Granite-3.1-3B-A800M`, 1,280 experts: `45.07 tok/s` = `2.59×` FP16 eager, `3.74×` less VRAM; autograd-safe, `weights_only=True` save/load) | **Zero** |
 | `dream.wanda` | **`DreamWanda-BOS` & `DreamSplit-Wanda`** | Zero-data 50% unstructured and hardware **2:4 structured pruning** with Exact Core Absorption | **Zero** |
 | `dream.sidefile` | **`DreamSide`** | 1-bit / 2-bit / 3-bit `<BOS>`-OBS delta side files for base-model recovery (`-39%` 1-bit KL) | **Zero** |
 
@@ -37,7 +37,7 @@ Seed any pretrained or unified LLM with **only its beginning-of-sequence token `
 Pin to a tagged release for reproducibility:
 
 ```bash
-pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.4.0"
+pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.4.1"
 ```
 
 Or for local development:
@@ -66,7 +66,7 @@ dream quant --model Qwen/Qwen2.5-7B-Instruct --method dreamawq --bits 3
 ```python
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from dream import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit
+from dream import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit, fast_generate
 
 tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-3B-Instruct")
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-3B-Instruct", torch_dtype=torch.float16).cuda()
@@ -76,6 +76,11 @@ save_dreamsplit_2bit(model, "dreamsplit_3b.pt", model_id="Qwen/Qwen2.5-3B-Instru
 
 # Reload later onto any device with real packed 2-bit weights & shared INT8 cores intact:
 reloaded = load_dreamsplit_2bit("dreamsplit_3b.pt", device="cuda")
+
+# Use `fast_generate` (StaticCache + torch.compile CUDA graphs) to get full Triton benchmark speed
+# (plain `model.generate()` runs eagerly at ~12-18 tok/s due to Python launch overhead):
+ids = tok("Write a clean Python function merge_intervals(intervals):", return_tensors="pt").input_ids.cuda()
+out = fast_generate(reloaded, ids, max_new_tokens=128)
 ```
 
 ### 2. `DreamNull` Continual Learning (AdamW-Safe!)
@@ -154,21 +159,21 @@ with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, 
 | FP16 Baseline (`torch.compile` + `StaticCache`, `fullgraph=True`) | `6,271.0 MB` | `8.75 tok/s` | — | `0.50×` |
 | Pure-PyTorch 2-Bit (`W2G64` + INT8 Core `r=64`, Eager) | `1,601.9 MB` (`3.91×` less) | `1.92 tok/s` | `1.00×` | `0.11×` |
 | Fused Triton 2-Bit (`v0.3.2`, Eager) | `1,679.5 MB` (`3.73×` less) | `12.23 tok/s` | `6.37×` | `0.70×` |
-| **Fused Triton 2-Bit (`v0.3.2`, `torch.compile` + `StaticCache`, `fullgraph=True`)** | **`1,679.5 MB` (`3.73×` less)** | **`37.93 tok/s`** | **`19.76×` faster** | **`2.16×` faster** *(and `4.33×` vs FP16 compiled)* |
+| **Fused Triton 2-Bit (`v0.3.2`, `torch.compile` + `StaticCache`, `fullgraph=True`)** | **`1,679.5 MB` (`3.73×` less)** | **`37.93 tok/s`** | **`19.76×` faster** | **`2.16×` faster** |
 
-**2. Full-Layer & Co-Input Group Decode Latency (`M=1` token, dedicated Tesla T4, `W2G64` + INT8 Core `r=64`):**
+**2. Single-Layer & Co-Input Group Decode Latency (`M=1` token, dedicated Tesla T4, `W2G64` + INT8 Core `r=64`):**
 
 | Layer / Co-Input Group | FP16 cuBLAS | Pure-PyTorch 2-Bit | **Fused Triton 2-Bit (`v0.3.2`, shared `U`)** | vs PyTorch 2-Bit | vs FP16 |
 |---|---:|---:|---:|---:|---:|
 | `Qwen2.5-3B k_proj` (`256 × 2048`) | `0.023 ms` | `0.441 ms` | `0.079 ms` | `5.59×` | `0.29×` |
 | `Qwen2.5-3B q_proj` (`2048 × 2048`) | `0.051 ms` | `1.014 ms` | `0.081 ms` | `12.54×` | `0.62×` |
-| `Qwen2.5-3B mlp.gate_proj` (`11008 × 2048`) | `0.181 ms` | `3.683 ms` | **`0.079 ms`** | **`46.79×`** | **`2.29×` faster** |
-| `Qwen2.5-3B mlp.down_proj` (`2048 × 11008`) | `0.179 ms` | `3.656 ms` | `0.187 ms` | `19.52×` | `0.95×` |
-| `Llama-3-8B mlp.gate_proj` (`14336 × 4096`) | `0.487 ms` | `9.535 ms` | **`0.181 ms`** | **`52.62×`** | **`2.69×` faster** |
-| `Qwen2.5-3B gate_proj + up_proj` (shared `U`) | `0.404 ms` | — | **`0.243 ms`** | — | **`1.67×` faster** |
-| `Qwen2.5-3B q/k/v` (shared `U`) | `0.070 ms` | — | `0.328 ms` | — | `0.21×` |
+| `Qwen2.5-3B mlp.gate_proj` (`11008 × 2048`, excl. `x @ U`) | `0.181 ms` | `3.683 ms` | **`0.079 ms`** | **`46.79×`** | **`2.29×` faster** |
+| `Qwen2.5-3B mlp.down_proj` (`2048 × 11008`, excl. `x @ U`) | `0.179 ms` | `3.656 ms` | `0.187 ms` | `19.52×` | `0.95×` |
+| `Llama-3-8B mlp.gate_proj` (`14336 × 4096`, excl. `x @ U`) | `0.487 ms` | `9.535 ms` | **`0.181 ms`** | **`52.62×`** | **`2.69×` faster** |
+| `Qwen2.5-3B gate_proj + up_proj` (incl. shared `x @ U`) | `0.404 ms` | — | **`0.243 ms`** | — | **`1.67×` faster** |
+| `Qwen2.5-3B q/k/v` (incl. shared `x @ U`) | `0.070 ms` | — | `0.328 ms` | — | `0.21×` |
 
-> **Honest note:** In eager mode, Python/kernel launch overhead on small `q/k/v` projections still limits `Qwen2.5-3B` to `12.23 tok/s` (`0.70×` FP16 eager). Enabling CUDA graphs via `torch.compile(mode="reduce-overhead", fullgraph=True)` + `StaticCache` eliminates launch overhead and unlocks **`37.93 tok/s`** (**`2.16×` faster than FP16 eager `17.54 tok/s`** and **`4.33×` faster than FP16 compiled `8.75 tok/s`**) at **`3.73×` lower model VRAM (`1.68 GB` vs `6.27 GB`)**. Reproduce with `python benchmarks/bench_triton_2bit.py --compile`.
+> **Honest note:** In eager mode (`model.generate()`), Python/kernel launch overhead on small `q/k/v` projections limits `Qwen2.5-3B` to `12.23 tok/s` (`0.70×` FP16 eager). Using **`fast_generate()`** (CUDA graphs via `torch.compile(mode="reduce-overhead", fullgraph=True)` + `StaticCache`) eliminates launch overhead and unlocks **`37.93 tok/s`** (**`2.16×` faster than FP16 eager `17.54 tok/s`**) at **`3.73×` lower model VRAM (`1.68 GB` vs `6.27 GB`)**. Note that in the same `StaticCache` benchmark FP16 compiled regressed to `8.75 tok/s`, so all headline speedups compare against the faster FP16 eager baseline (`17.54 tok/s`). Single-layer rows measure the fused Triton GEMV + INT8 core kernel given pre-projected `z = x @ U`; the co-input group rows (`gate_proj + up_proj` `1.67×`, `q/k/v` `0.21×`) include the shared `x @ U` cost. Reproduce with `python benchmarks/bench_triton_2bit.py --compile`.
 
 #### Live Side-by-Side 2-Bit Output Contrast (Verbatim Greedy $T=0$, Real `uint8`-Packed `Qwen2.5-3B-Instruct`)
 
@@ -183,12 +188,12 @@ with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, 
 - **Benchmark metrics (`Qwen2.5-3B-Instruct`, `W2G64`, `2.81` eff. bits/param):** `DreamSplit-INT8` achieves **Code PPL `5.90`** (`3.98×` better than `WikiText-GPTQ 23.51`, `2.28×` better than iso-bitwidth `WikiSplit 13.43`) and **ARC-Easy `61.0%`** (`+14.0 pp` over `WikiSplit 47.0%`). At `W3G128` (`3.55b`), `DreamSplit` reaches **`32.0%` GSM8K** (exceeding FP16 `30.0%`).
 - **MoE (`IBM Granite-3.1-1B-A400M`, `768` Experts, `W3G128`):** `<BOS>` self-dreams increase minimum expert hits **`7.1×`** over WikiText (`121` vs. `17`, `0.00%` starved `<50`), and `DreamSplit-MoE` recovers **`100.0%` of FP16 ARC-Easy (`60.0%`)** while cutting WikiText PPL `-26%` below `WikiText-GPTQ`.
 
-#### Shared-Core MoE 2-Bit Fused Triton Kernel (`v0.4.0`, Verified on NVIDIA Tesla T4)
+#### Shared-Core MoE 2-Bit Fused Triton Kernel (`v0.4.0+`, Verified on NVIDIA Tesla T4)
 
-`include_moe=True` packs all `E` experts of each sparse MoE layer into two real `uint8` bit-packed 2-bit banks (`gate+up` and `down`) that share **one** FP16 `<BOS>` basis `U_shared` per stage (Granite-MoE, Mixtral, Qwen2/3-MoE, OLMoE; `transformers 4.45–5.x`). At decode time, every MoE layer executes only two `z = x @ U_shared` projections and two fused Triton launches regardless of `E` and `top_k`, reading **only the routed experts' weights** (`k` of `E`). Basis and Hessian statistics come from all tokens entering the MoE block, eliminating expert starvation for unrouted experts. Passing `experts_only=True` keeps tiny attention layers in FP16 while packing 100% of MoE expert banks to 2-bit Shared-Core (`3.6×–3.7×` full-model VRAM reduction with clean code generation). Verified **`174/174` pytest tests passing on real Tesla T4 CUDA** (`torch 2.14.1+cu130`).
+`include_moe=True` packs all `E` experts of each sparse MoE layer into two real `uint8` bit-packed 2-bit banks (`gate+up` and `down`) that share **one** FP16 `<BOS>` basis `U_shared` per stage (Granite-MoE, Mixtral, Qwen2/3-MoE, OLMoE; `transformers 4.45–5.x`). At decode time, every MoE layer executes only two `z = x @ U_shared` projections and two fused Triton launches regardless of `E` and `top_k`, reading **only the routed experts' weights** (`k` of `E`). Basis and Hessian statistics come from all tokens entering the MoE block, eliminating expert starvation for unrouted experts. Passing `experts_only=True` keeps tiny attention layers in FP16 while packing 100% of MoE expert banks to 2-bit Shared-Core (`3.6×–3.7×` full-model VRAM reduction). Verified **`174/174` pytest tests passing on real Tesla T4 CUDA** (`torch 2.14.1+cu130`).
 
 ```python
-from dream import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit
+from dream import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit, fast_generate
 
 # Pack all MoE experts (keeping tiny attention layers in FP16 for highest quality):
 pack_model_dreamsplit_2bit(
@@ -196,30 +201,39 @@ pack_model_dreamsplit_2bit(
 )
 save_dreamsplit_2bit(model, "granite_3b_moe_2bit.pt")
 model = load_dreamsplit_2bit("granite_3b_moe_2bit.pt", device="cuda")
+out = fast_generate(model, ids, max_new_tokens=128)  # compiled CUDA-graph decode
 ```
 
 **1. End-to-End Real Bit-Packed MoE Models (`128` new tokens, greedy, dedicated Tesla T4, `experts_only=True`, `rank=64`, `W2G64` — [3B JSON](benchmarks/results_moe_v040_3b_clean_t4.json), [1B JSON](benchmarks/results_moe_v040_1b_clean_t4.json)):**
 
-| Model (`transformers 5.24.1`, T4) | Weights VRAM | Checkpoint Disk | FP16 Eager | PyTorch 2-Bit | Triton Eager | **Triton Compiled (`fullgraph=True`)** | WikiText-2 PPL (16k tok) |
+| Model (`transformers 5.24.1`, T4) | Weights VRAM | Checkpoint Disk | FP16 Eager | PyTorch 2-Bit | Triton Eager (`generate()`) | **Triton Compiled (`fast_generate()`)** | WikiText-2 PPL (16k tok) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`Granite-3.1-3B-A800M`** (`1,280` experts) | `6,607.5 → 1,764.8 MB` (**`3.74×` less**) | `1,877.4 MB` | `17.38 tok/s` | `3.02 tok/s` | `13.93 tok/s` (`0.80×`) | **`45.07 tok/s`** (**`2.59×` FP16**, `14.9×` PyTorch) | `19.099` *(FP16 `7.802`; clean Python `merge_intervals`)* |
-| **`Granite-3.1-1B-A400M`** (`768` experts) | `2,669.7 → 739.7 MB` (**`3.61×` less**) | `840.2 MB` | `24.47 tok/s` | `4.34 tok/s` | `18.10 tok/s` (`0.74×`) | **`69.07 tok/s`** (**`2.82×` FP16**, `15.9×` PyTorch) | `39.871` *(FP16 `9.121`; coherent Python + prose)* |
+| **`Granite-3.1-3B-A800M`** (`1,280` experts) | `6,607.5 → 1,764.8 MB` (**`3.74×` less**) | `1,877.4 MB` | `17.38 tok/s` | `3.02 tok/s` | `13.93 tok/s` (`0.80×`) | **`45.07 tok/s`** (**`2.59×` FP16**, `14.9×` PyTorch) | `19.099` *(FP16 `7.802`)* |
+| **`Granite-3.1-1B-A400M`** (`768` experts) | `2,669.7 → 739.7 MB` (**`3.61×` less**) | `840.2 MB` | `24.47 tok/s` | `4.34 tok/s` | `18.10 tok/s` (`0.74×`) | **`69.07 tok/s`** (**`2.82×` FP16**, `15.9×` PyTorch) | `39.871` *(FP16 `9.121`)* |
+
+> **Honest quality caveat for 2-bit MoE (`W2G64`):** Extreme 2-bit quantization of small sparse MoEs trades substantial perplexity for VRAM/speed (`Granite-3B` WikiText-2 PPL rises `7.802 → 19.099`; `Granite-1B` rises `9.121 → 39.871`). In the 128-token `merge_intervals` sample, `Granite-3B` outputs valid function signature, docstring, and sorting before truncating at the 128-token limit (prior to the merge loop, so functional correctness is unverified), while `Granite-1B` produces syntactically valid Python whose merge logic is **incorrect** (does not actually merge intervals). Use `W3G128` (`dream split` / simulated MoE or larger backbones) when higher fidelity is required.
 
 **2. MoE Layer Microbenchmark (`M=1` token, rotating routed experts every step, basis projection included, dedicated Tesla T4):**
 
 | MoE Expert Bank (`W2G64` + Shared INT8 Core `r=64`) | Bank Size (FP16 → 2-Bit) | `gate_up` Triton vs FP16 | `gate_up` vs PyTorch 2-Bit | Full Expert Stage vs FP16 | Full Stage vs PyTorch 2-Bit |
 |---|---:|---:|---:|---:|---:|
-| `Granite-3B-style` (`E=40`, `k=8`, `2048/512`) | `251.7 → 47.8 MB` (`5.27×`) | **`1.41×–1.52×`** | `28.4×–28.9×` | **`1.15×–1.24×`** | `12.3×–13.9×` |
+| **`Granite-3.1-3B-A800M` (actual `E=40`, `k=8`, `1536/512`)** | `188.7 → 36.5 MB` (`5.17×`) | `1.23×–1.26×` | `26.4×–27.6×` | **`0.93×–0.96×`** *(slightly slower eager)* | `13.5×` |
+| `Granite-3B-style` (`E=40`, `k=8`, `2048/512`) | `251.7 → 47.8 MB` (`5.27×`) | `1.41×–1.52×` | `28.4×–28.9×` | `1.15×–1.24×` | `12.3×–13.9×` |
 | `Qwen-MoE-style` (`E=64`, `k=8`, `2048/1408`) | `1,107.3 → 194.0 MB` (`5.71×`) | **`3.25×–3.46×`** | `67.7×–68.1×` | **`1.71×–1.78×`** | `24.4×–24.6×` |
 | `Large-MoE` (`E=128`, `k=8`, `4096/1536`) | `4,831.8 → 816.3 MB` (`5.92×`) | **`3.05×–3.93×`** | `66.9×–68.6×` | **`1.75×–2.83×`** | `33.9×–53.5×` |
 
-Reproduce both microbenchmarks and end-to-end Granite-MoE measurements with `python benchmarks/bench_moe_2bit.py --compile --experts-only`.
+> Note: On the tiny actual `Granite-3.1-3B-A800M` intermediate width (`1536/512`), eager microbench full-stage latency is `0.93×–0.96×` FP16 due to launch overhead, while end-to-end compiled decoding (`fast_generate()`) reaches `45.07 tok/s` (`2.59×` FP16 eager). Larger expert dimensions (`Qwen-MoE`, `Large-MoE`) win decisively even in eager mode.
+
+Reproduce the microbenchmarks and end-to-end Granite-MoE measurements with:
+```bash
+python benchmarks/bench_moe_2bit.py --model ibm-granite/granite-3.1-3b-a800m-instruct --experts-only --ppl-tokens 16384
+```
 
 ### 3. `DreamWalk` Zero-Drift Weight-Space Exploration
 
 - **Stability (`DeepSeek-R1-Distill-Qwen-1.5B`, matched norm $\sigma=0.08$):** Cuts validation $\Delta$PPL by **`45×`** (`+0.005` vs. `+0.237` for isotropic PSN) and KL drift by **`40%`** (`0.0385` vs. `0.0639`), while principal-subspace noise diverges to `5.5 × 10^6` PPL at $\sigma=0.06$.
 - **Hard Reasoning (`48` tasks: `24` Knights & Knaves + `24` MATH-500 L4–5, `Qwen2.5-1.5B-Instruct`, $K=8$):** At matched $\sigma=0.25$, `DreamWalk` achieves **`3.0×` higher Pass@8** (`37.50%` vs. `12.50%` isotropic PSN) and **`2.3×` lower collapse** (`0.78%` vs. `1.82%`). Pure greedy `DreamWalk` ($T=0$, $\sigma=0.30$) reaches **`33.33%` Pass@8** with the lowest collapse rate across all arms (`0.52%` vs. `1.56%` for standard $T=0.7$ sampling).
-- **80-Problem GSM8K (`Qwen2.5-1.5B-Instruct`, $K=8$, pure greedy $T=0$):** Pure-greedy `Hard DreamWalk` ($r=64, \sigma=0.25$) surpasses standard $T=0.7$ token sampling by **`+15.0 pp` Maj@8** (`42.50%` vs. `27.50%`), **`+8.75 pp` Pass@1** (`27.50%` vs. `18.75%`), and **`+7.50 pp` Pass@8** (`68.75%` vs. `61.25%`) with `0.00%` collapse; continuous **`Spectral DreamWalk`** ($\tau=0.20, \sigma=0.25$) pushes **Pass@8 to `73.75%`** (**`+12.50 pp`** over $T=0.7$, **`+17.50 pp`** over isotropic PSN) with `0.00%` collapse.
+- **80-Problem GSM8K (`Qwen2.5-1.5B-Instruct`, $K=8$, pure greedy $T=0$):** Pure-greedy `Hard DreamWalk` ($r=64, \sigma=0.25$) reaches **`42.50%` Maj@8** (`+15.0 pp` over `T=0.7` `27.50%`), **`27.50%` Pass@1** (`+8.75 pp`), and **`68.75%` Pass@8** (`+7.50 pp`) with `0.00%` collapse; continuous **`Spectral DreamWalk`** ($\tau=0.20, \sigma=0.25$) reaches **`73.75%` Pass@8** (`+17.50 pp` over isotropic PSN `56.25%`, $p \approx 0.02$; `+12.50 pp` over `T=0.7` `61.25%`, $p \approx 0.09$ at $n=80$, so larger multi-seed sweeps of 300+ tasks are recommended to establish tighter confidence intervals against `T=0.7`) with `0.00%` collapse.
 - **Online GRPO (`60` steps on hard K&K):** Cuts zero-variance rollout groups from `97.08%` (standard GRPO) and `92.50%` (PSN-GRPO) down to **`27.92%`** (`6.2%–7.5%` through step 40).
 
 ---
@@ -253,6 +267,7 @@ dream-llm/
 │   ├── split.py          # DreamSplit, DreamSplit-MoE, real uint8 2-bit pack/save/load
 │   ├── moe_split.py      # Shared-core MoE: packed 2-bit expert banks & HuggingFace MoE block adapters
 │   ├── triton_kernel.py  # Fused Triton 2-bit dequant-GEMV kernels, dense & MoE (auto CUDA dispatch)
+│   ├── generate.py       # `fast_generate`: StaticCache + torch.compile CUDA-graph decoding
 │   ├── wanda.py          # DreamWanda-BOS & DreamSplit-Wanda (50% & 2:4 pruning)
 │   ├── sidefile.py       # DreamSide 1/2/3-bit base-recovery delta side files
 │   └── cli.py            # `dream` CLI entrypoint
@@ -265,11 +280,23 @@ dream-llm/
 │   └── bench_moe_2bit.py
 └── tests/
     ├── test_dream_core.py
+    ├── test_generate.py
     ├── test_triton_fused.py
     ├── test_moe_triton.py
     ├── compiled_decode_check.py
     └── moe_decode_check.py
 ```
+
+---
+
+## Related Work & Attribution
+
+`dream-llm` builds directly on and extends several prior lines of work that should be credited alongside this repository:
+
+- **BOS-Seeded Self-Calibration:** Williams & Aletras (*Self-Calibration for Post-Training Quantization of Large Language Models*, NAACL 2025, `arXiv:2410.17170`) introduced `<BOS>`-seeded model-generated calibration for standard GPTQ, AWQ, and 2:4 Wanda. `dream.quant` (`DreamQuant-BOS` / `DreamAWQ-BOS`) and `dream.wanda` evaluate and extend this mechanism; `DreamSplit` extends it with shared INT8 cores and real bit-packed dense/MoE Triton kernels.
+- **Low-Rank + 2-Bit Decomposition:** **CALDERA** (Saha et al., 2024, `arXiv:2405.18886`) introduced $Q + LR$ 2-bit plus low-rank weight decomposition; `DreamSplit` anchors the basis to shared `<BOS>` self-excavation across co-input dense projections and across all $E$ MoE experts with closed-form Exact Core Absorption.
+- **Nullspace Continual Learning:** **GPM** (Saha et al., ICLR 2021) and **Adam-NSCL** (Wang et al., CVPR 2021; `arXiv:2207.12061` and follow-ups such as **NSPO** ICLR 2026 / **OGE** 2026) pioneered orthogonal gradient projection to prevent forgetting; `DreamNull` eliminates external replay/old-task buffers by excavating the protected subspace solely from `<BOS>` self-dreams.
+- **Weight-Space Exploration & Pruning:** **PSN-RLVR** (`arXiv:2602.02555`) introduced isotropic parameter-space noise for reasoning RLVR (`DreamWalk` restricts noise to the `<BOS>` nullspace/spectral filter with zero-mutation batched hooks); **Wanda** (Sun et al., ICLR 2024) and **REAP** (Lasby et al., 2025) underpin dense 2:4 and physical MoE expert pruning.
 
 ---
 

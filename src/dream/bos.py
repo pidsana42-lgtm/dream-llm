@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Iterable
+import warnings
 
 import torch
 import torch.nn as nn
@@ -168,6 +169,13 @@ def extract_bos_subspace(
     min_floor: float = 1e-4,
 ) -> SubspaceDecomposition:
     """Extract top-r orthonormal <BOS> core basis U and ridge-floored deflated Hessian."""
+    if not torch.isfinite(H).all():
+        warnings.warn(
+            "Non-finite values (NaN/Inf) detected in input Hessian H; replacing with 0 before "
+            "eigendecomposition, which may yield a meaningless <BOS> core basis.",
+            UserWarning,
+            stacklevel=2,
+        )
     H_f = torch.nan_to_num(H.float(), nan=0.0, posinf=0.0, neginf=0.0)
     H_sym = 0.5 * (H_f + H_f.T)
     scale = float(H_sym.abs().max().item())

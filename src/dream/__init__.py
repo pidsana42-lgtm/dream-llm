@@ -1,6 +1,6 @@
 """dream — Unified Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from dream.bos import (
     collect_layer_hessians,
@@ -10,6 +10,7 @@ from dream.bos import (
     resolve_bos_token_id,
     sample_bos_dreams,
 )
+from dream.generate import clear_fast_generate_cache, fast_generate
 from dream.moe_split import RealPacked2BitSharedCoreMoE, SharedCoreMoEBlock, SharedCoreMoEExperts
 from dream.nullspace import (
     NullspaceOptimizerWrapper,
@@ -49,6 +50,8 @@ __all__ = [
     "TRITON_AVAILABLE",
     "triton_2bit_linear",
     "triton_moe_2bit_shared_core_forward",
+    "fast_generate",
+    "clear_fast_generate_cache",
     "BatchedDreamWalkContext",
     "DreamWalkContext",
     "apply_dreamwalk_noise",
