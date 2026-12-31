@@ -17,6 +17,23 @@ import torch.nn as nn
 from dream.bos import projection_weight
 
 
+def _walk_basis(weight, basis):
+    if basis.ndim != 2 or basis.shape[0] != weight.shape[1] or not 0 < basis.shape[1] <= basis.shape[0]:
+        raise ValueError("DreamWalk requires a basis with shape (input dimension, rank)")
+    basis = basis.to(device=weight.device, dtype=torch.float32)
+    if not bool(torch.isfinite(basis).all()):
+        raise ValueError("DreamWalk requires a finite basis")
+    return basis
+
+
+def _walk_generator(generators, device, seed):
+    if seed is None:
+        return None
+    if device not in generators:
+        generators[device] = torch.Generator(device=device).manual_seed(seed)
+    return generators[device]
+
+
 @torch.no_grad()
 def apply_dreamwalk_noise(
     weight: torch.Tensor,
@@ -27,19 +44,25 @@ def apply_dreamwalk_noise(
 ) -> torch.Tensor:
     """Compute a nullspace weight perturbation dW = sigma * (E (I - U U^T)) scaled by row RMS."""
     w_f = weight.float()
-    U_f = U.to(device=weight.device, dtype=torch.float32)
+    U_f = _walk_basis(weight, U)
+    if sigma == 0 or U_f.shape[1] == w_f.shape[1]:
+        return torch.zeros_like(weight)
     noise = torch.randn(w_f.shape, device=weight.device, dtype=torch.float32, generator=generator)
     if saliency_mask is not None:
         noise = noise * saliency_mask.to(device=weight.device, dtype=torch.float32)
     noise_null = noise - (noise @ U_f) @ U_f.T
-    w_rms = w_f.pow(2).mean(dim=1, keepdim=True).sqrt().clamp(min=1e-8)
+    w_rms = w_f.pow(2).mean(dim=1, keepdim=True).sqrt()
     n_rms = noise_null.pow(2).mean(dim=1, keepdim=True).sqrt().clamp(min=1e-8)
     delta = (sigma * w_rms / n_rms) * noise_null
     return delta.to(dtype=weight.dtype)
 
 
 class DreamWalkContext:
-    """Context manager that temporarily perturbs weights in the <BOS> nullspace and restores bit-identically."""
+    """Temporarily perturb weights and restore their bytes at exit, including failed entry.
+
+    All aliases of an in-place weight see the same perturbation. Parameters and
+    buffers outside the targeted weights are outside the restoration scope.
+    """
 
     def __init__(
         self,
@@ -54,30 +77,43 @@ class DreamWalkContext:
         self.sigma = sigma
         self.seed = seed
         self.backup_on_cpu = backup_on_cpu
-        self._backups: dict[str, torch.Tensor] = {}
+        self._backups: list[list[tuple[nn.Parameter, torch.Tensor]]] = []
 
     @torch.no_grad()
     def __enter__(self):
-        gen = None
-        if self.seed is not None:
-            dev = next(iter(self.modules.values())).weight.device
-            gen = torch.Generator(device=dev).manual_seed(self.seed)
-        for name, mod in self.modules.items():
-            if name not in self.bases:
-                continue
-            # Backup exact original tensor so FP16/BF16 restoration is bit-for-bit exact (zero drift!)
-            bak = mod.weight.data.detach().clone()
-            self._backups[name] = bak.cpu() if self.backup_on_cpu else bak
-            weight = projection_weight(mod)
-            delta = apply_dreamwalk_noise(weight, self.bases[name], sigma=self.sigma, generator=gen)
-            weight.add_(delta)
+        backups = []
+        self._backups.append(backups)
+        generators = {}
+        seen = {}
+        try:
+            for name, mod in self.modules.items():
+                if name not in self.bases:
+                    continue
+                weight = projection_weight(mod)
+                basis = _walk_basis(weight, self.bases[name])
+                if self.sigma == 0 or basis.shape[1] == weight.shape[1]:
+                    continue
+                param = mod.weight
+                if param in seen:
+                    previous, transposed = seen[param]
+                    if transposed != (not isinstance(mod, nn.Linear)) or not torch.equal(previous, basis):
+                        raise ValueError(f"Conflicting DreamWalk basis or layout for shared weight {name!r}")
+                    continue
+                seen[param] = (basis, not isinstance(mod, nn.Linear))
+                gen = _walk_generator(generators, weight.device, self.seed)
+                delta = apply_dreamwalk_noise(weight, basis, sigma=self.sigma, generator=gen)
+                dev = "cpu" if self.backup_on_cpu else param.device
+                backups.append((param, param.detach().to(device=dev, copy=True)))
+                weight.add_(delta)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         return self
 
     @torch.no_grad()
     def __exit__(self, exc_type, exc_val, exc_tb):
-        for name, bak in self._backups.items():
-            self.modules[name].weight.data.copy_(bak.to(self.modules[name].weight.device))
-        self._backups.clear()
+        for param, backup in reversed(self._backups.pop()):
+            param.copy_(backup)
         return False
 
 
@@ -107,76 +143,79 @@ class BatchedDreamWalkContext:
         self.rank = rank
         self.batch_size = batch_size
         self.seed = seed
-        self._handles: list = []
+        if rank < 1 or batch_size < 1:
+            raise ValueError("DreamWalk rank and batch_size must be positive")
+        self._handles: list[list[torch.utils.hooks.RemovableHandle]] = []
+
+    def _factors(self, weight, basis, generator):
+        d_out, d_in = weight.shape
+        k = min(self.rank, d_in, d_out)
+        g = self.batch_size
+        options = {"device": weight.device, "dtype": torch.float32, "generator": generator}
+        b = torch.randn((g, d_in, k), **options)
+        a = torch.randn((g, k, d_out), **options)
+        b = b - basis @ (basis.T @ b)
+        aat = a @ a.transpose(1, 2)
+        btb = b.transpose(1, 2) @ b
+        frob_sq = (aat * btb).sum(dim=(1, 2)).clamp(min=1e-12)
+        alpha = (self.sigma * weight.float().norm()) / frob_sq.sqrt()
+        return b.to(weight.dtype), (a * alpha[:, None, None]).to(weight.dtype)
+
+    def _make_hook(self, b, a):
+        walks = self.batch_size
+
+        def hook(_module, args, kwargs, output):
+            x = args[0] if args else kwargs["input"]
+            if walks == 1:
+                delta = (x @ b[0]) @ a[0]
+            else:
+                batch = x.shape[0] if x.ndim > 1 else 1
+                if batch % walks:
+                    raise ValueError(
+                        f"Input batch size {batch} is incompatible with BatchedDreamWalkContext batch_size={walks}."
+                    )
+                repeat = batch // walks
+                rows = x.flatten(1, -2) if x.ndim > 2 else x.unsqueeze(1)
+                b_batch = b if repeat == 1 else b.repeat_interleave(repeat, dim=0)
+                a_batch = a if repeat == 1 else a.repeat_interleave(repeat, dim=0)
+                delta = (rows @ b_batch @ a_batch).reshape(output.shape)
+            return output + delta.to(dtype=output.dtype)
+
+        return hook
 
     @torch.no_grad()
     def __enter__(self):
-        gen = None
-        if self.seed is not None:
-            dev = next(iter(self.modules.values())).weight.device
-            gen = torch.Generator(device=dev).manual_seed(self.seed)
-
-        for name, mod in self.modules.items():
-            if name not in self.bases:
-                continue
-            W = projection_weight(mod)
-            d_out, d_in = W.shape
-            dev, dt = W.device, W.dtype
-            U_f = self.bases[name].to(device=dev, dtype=torch.float32)
-            k = min(self.rank, d_in, d_out)
-            G = self.batch_size
-
-            # Low-rank factors: B (G, d_in, k), A (G, k, d_out)
-            B = torch.randn((G, d_in, k), device=dev, dtype=torch.float32, generator=gen)
-            A = torch.randn((G, k, d_out), device=dev, dtype=torch.float32, generator=gen)
-
-            # Project B strictly into the <BOS> nullspace: B_tilde = (I - U U^T) B
-            # U_f^T @ B -> (G, r, k) via einsum
-            UtB = torch.einsum("dr,gdk->grk", U_f, B)
-            B_tilde = B - torch.einsum("dr,grk->gdk", U_f, UtB)
-
-            # Exact Frobenius norm ||A_g^T B_tilde_g^T||_F = sqrt(tr((A_g A_g^T)(B_tilde_g^T B_tilde_g)))
-            AAt = torch.bmm(A, A.transpose(1, 2))             # (G, k, k)
-            BtB = torch.bmm(B_tilde.transpose(1, 2), B_tilde)  # (G, k, k)
-            frob_sq = (AAt * BtB).sum(dim=(1, 2)).clamp(min=1e-12)
-            w_frob = W.float().norm().clamp(min=1e-8)
-            alpha = (self.sigma * w_frob) / frob_sq.sqrt()     # (G,)
-            A_scaled = (A * alpha.view(G, 1, 1)).to(dtype=dt)
-            B_cast = B_tilde.to(dtype=dt)
-
-            def _make_hook(B_mat: torch.Tensor, A_mat: torch.Tensor, n_walks: int):
-                def _hook(_mod, inputs, output):
-                    x = inputs[0]
-                    orig_shape = x.shape
-                    if x.dim() == 2:
-                        x3 = x.unsqueeze(1)  # (B, 1, d_in)
-                    else:
-                        x3 = x.reshape(orig_shape[0], -1, orig_shape[-1])
-                    bsz = x3.shape[0]
-                    if n_walks == 1:
-                        dy = torch.matmul(torch.matmul(x3, B_mat[0]), A_mat[0])
-                    elif bsz == n_walks:
-                        dy = torch.bmm(torch.bmm(x3, B_mat), A_mat)
-                    elif bsz % n_walks == 0:
-                        rep = bsz // n_walks
-                        dy = torch.bmm(
-                            torch.bmm(x3, B_mat.repeat_interleave(rep, dim=0)),
-                            A_mat.repeat_interleave(rep, dim=0),
-                        )
-                    else:
-                        raise ValueError(
-                            f"Input batch size {bsz} is incompatible with BatchedDreamWalkContext batch_size={n_walks}."
-                        )
-                    dy = dy.reshape(*orig_shape[:-1], A_mat.shape[-1]).to(dtype=output.dtype)
-                    return output + dy
-
-                return _hook
-
-            self._handles.append(mod.register_forward_hook(_make_hook(B_cast, A_scaled, G)))
+        handles = []
+        self._handles.append(handles)
+        generators = {}
+        seen = {}
+        registered = set()
+        try:
+            for name, mod in self.modules.items():
+                if name not in self.bases:
+                    continue
+                weight = projection_weight(mod)
+                basis = _walk_basis(weight, self.bases[name])
+                if self.sigma == 0 or basis.shape[1] == weight.shape[1]:
+                    continue
+                transposed = not isinstance(mod, nn.Linear)
+                if mod.weight in seen:
+                    previous, previous_layout, factors = seen[mod.weight]
+                    if previous_layout != transposed or not torch.equal(previous, basis):
+                        raise ValueError(f"Conflicting DreamWalk basis or layout for shared weight {name!r}")
+                else:
+                    gen = _walk_generator(generators, weight.device, self.seed)
+                    factors = self._factors(weight, basis, gen)
+                    seen[mod.weight] = basis, transposed, factors
+                if mod not in registered:
+                    handles.append(mod.register_forward_hook(self._make_hook(*factors), with_kwargs=True))
+                    registered.add(mod)
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        for h in self._handles:
-            h.remove()
-        self._handles.clear()
+        for handle in self._handles.pop():
+            handle.remove()
         return False

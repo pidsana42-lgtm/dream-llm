@@ -24,7 +24,7 @@ from dream.nullspace import (
     attach_nullspace_gradient_hooks,
 )
 from dream.quant import awq_quantize_matrix, gptq_quantize_matrix, quantize_model_dream
-from dream.sidefile import compress_delta_sidefile
+from dream.sidefile import apply_restore_sidefile, compress_delta_sidefile, make_restore_sidefile
 from dream.split import (
     RealPacked2BitLinear,
     SharedInt8Basis,
@@ -87,4 +87,6 @@ __all__ = [
     "prune_matrix_wanda",
     "dreamsplit_prune_matrix",
     "compress_delta_sidefile",
+    "make_restore_sidefile",
+    "apply_restore_sidefile",
 ]
