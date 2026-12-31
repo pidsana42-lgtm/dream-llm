@@ -335,6 +335,7 @@ def extract_bos_subspace_dual_gram(
     and normalize. Eigenvalues use gram_scale/N (default 2, matching
     collect_layer_hessians; pass 1 for conventional second moments).
     Returns only numerically supported directions, which may be fewer than rank.
+    FP64 is preserved. Lower-precision floating-point input is promoted to FP32.
     For N >= d use the smaller primal Gram. Never constructs H_deflated.
     """
     if X.ndim != 2 or min(X.shape) < 1 or rank < 1:
@@ -437,7 +438,8 @@ def collect_layer_bos_bases(
             if active_mask is not None:
                 if x.shape[0] != active_mask.numel():
                     raise ValueError(f"Masked BOS collection requires token-aligned activations for {key!r}")
-                x = x[active_mask.reshape(-1).to(device=x.device, dtype=torch.bool)]
+                selected = active_mask.reshape(-1).nonzero(as_tuple=True)[0][:remaining]
+                x = x.index_select(0, selected.to(x.device))
             x = x[:remaining]
             if x.shape[0]:
                 dtype = torch.float64 if x.dtype == torch.float64 else torch.float32

@@ -179,3 +179,13 @@ def test_collection_exception_and_empty():
     assert torch.equal(rng, torch.get_rng_state())
     with pytest.raises(ValueError, match="nonempty"):
         collect_layer_bos_bases(model, [], {"proj": model.proj})
+
+
+def test_collection_all_padding_is_explicitly_skipped():
+    model = MaskModel()
+    with pytest.warns(UserWarning, match="No BOS activations"):
+        result = collect_layer_bos_bases(
+            model, [torch.tensor([1, 2])], {"proj": model.proj}, attention_masks=[torch.zeros(2)]
+        )
+    assert not result
+    assert not model.proj._forward_hooks and not model.proj.training
