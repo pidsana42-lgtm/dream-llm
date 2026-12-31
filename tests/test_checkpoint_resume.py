@@ -69,7 +69,10 @@ def test_resume_in_fresh_process(tmp_path, mode):
     advance(model, optimizer, scheduler, 600)
     save(uninterrupted, model, optimizer, scheduler)
     root = Path(__file__).resolve().parents[1]
-    env = {**os.environ, "PYTHONPATH": str(root / "src"), "OMP_NUM_THREADS": "1"}
+    paths = [str(root / "src")]
+    if os.environ.get("PYTHONPATH"):
+        paths.append(os.environ["PYTHONPATH"])
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(paths), "OMP_NUM_THREADS": "1"}
     subprocess.run([sys.executable, __file__, str(source), str(child_file), mode],
                    cwd=root, env=env, check=True, timeout=60)
     assert_identical(torch.load(uninterrupted, weights_only=True), torch.load(child_file, weights_only=True))
