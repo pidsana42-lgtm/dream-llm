@@ -148,7 +148,8 @@ earlier compressed blocks and architecture-specific masks are taken into account
 |---|---:|---:|
 | Full suite with Transformers 5.27.1 | 317 | 17 CUDA-only |
 | Full suite with Transformers 5.15.1 | 314 | 17 CUDA-only, 3 newer model/processor cases |
-| Final calibration regression checks with Transformers 5.27.1 | 53 | 0 |
+| Calibration regression checks with Transformers 5.27.1 | 53 | 0 |
+| Checkpoint regression checks after the CUDA-discovered rotary buffer fix | 112 | 13 CUDA-only |
 
 Qwen3.5-0.8B used a cached BF16 snapshot (revision
 `2fc06364715b967f1860aea9cf38778875588b17`). The model exposed 24
@@ -159,6 +160,31 @@ the model classes declared in their original configs. Packed-checkpoint tests
 on the tiny models checked reloaded logits and, for hybrid Qwen, generated tokens.
 The speech tests also checked that packed checkpoints preserve decoder generation
 settings and that the Wav2Vec2 CLI reloads both simulated and packed checkpoints.
+
+#### Colab T4 integration results
+
+The CUDA runs used PyTorch 2.14.1+cu130, Transformers 5.27.1 and FP16
+activations. Each passing checkpoint reproduced the packed model's logits
+and generated tokens exactly after saving and reloading on the T4.
+
+| Checkpoint | Packing scope | Packed projections | Packed expert banks |
+|---|---|---:|---:|
+| Pretrained Qwen3.5-0.8B | One linear-attention block and one full-attention block | 15 | 0 |
+| Pretrained Whisper-tiny | All eight encoder and decoder transformer blocks | 64 | 0 |
+| Pretrained Qwen3-ASR-0.6B-hf | First audio block and first language block | 13 | 0 |
+| Random tiny Qwen4-MoE | Two blocks | 22 | 4 |
+| Random tiny Qwen4-Exp (Flash-Next architecture) | Two blocks with per-layer embeddings | 24 | 4 |
+
+The three pretrained cases passed at commit `ff96325`. Both Qwen4 cases
+initially showed a maximum logit difference of `6.103515625e-05` at reload.
+Explicit FP16 casting had changed the rotary buffers before saving. Commit
+`e6c2c67` preserves those buffer dtypes. Reruns of both tiny Qwen4 cases
+then reproduced their rotary buffers, logits and generated tokens exactly.
+
+On a single 2.5-second synthetic speech clip, packed Whisper-tiny changed
+“brown” to “round.” Qwen3-ASR produced the same transcript before and after
+the two-block pack. Corpus-level WER/CER and full-scale Qwen4/Qwen3.8
+compression remain unmeasured.
 
 ## Quickstart
 
