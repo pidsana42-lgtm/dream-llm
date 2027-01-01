@@ -188,6 +188,17 @@ compression remain unmeasured.
 
 ## Quickstart
 
+The `quant` and `split` commands display English progress on stderr. An
+interactive terminal gets a progress bar, and Colab or redirected logs get one
+line per update. ETA uses the observed processing time per block and covers the
+block-processing phase. Loading, calibration preparation and saving are shown
+as separate status messages. Pass `--no-progress` to suppress this output.
+
+Python calls are quiet by default. Pass `progress_callback=callback` to
+`quantize_model_dream` or `pack_model_dreamsplit_2bit` to receive
+`ProgressUpdate` objects with `phase`, `completed`, `total` and
+`eta_seconds`. The estimate becomes available after the first completed block.
+
 ### 1. Real Bit-Packed 2-Bit `DreamSplit` — Compress, Save & Reload
 
 ```bash

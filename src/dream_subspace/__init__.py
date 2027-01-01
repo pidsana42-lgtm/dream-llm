@@ -23,6 +23,7 @@ from dream_subspace.nullspace import (
     NullspaceProjector,
     attach_nullspace_gradient_hooks,
 )
+from dream_subspace.progress import ProgressUpdate
 from dream_subspace.quant import awq_quantize_matrix, gptq_quantize_matrix, quantize_model_dream
 from dream_subspace.sidefile import apply_restore_sidefile, compress_delta_sidefile, make_restore_sidefile
 from dream_subspace.split import (
@@ -44,6 +45,7 @@ from dream_subspace.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
 
 __all__ = [
     "__version__",
+    "ProgressUpdate",
     "get_decoder_layers",
     "discover_decoder_projections",
     "projection_shape",

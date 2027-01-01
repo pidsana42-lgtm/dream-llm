@@ -20,6 +20,7 @@ import torch.nn.functional as F
 from dream_subspace.bos import discover_co_input_groups, projection_shape, projection_weight
 from dream_subspace.architecture import has_3d_expert_parameters
 from dream_subspace.calibration import calibration_layers
+from dream_subspace.progress import ProgressCallback
 
 
 def fit_group_qparams_mse(W_blk: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -190,10 +191,13 @@ def quantize_model_dream(
     seed: int | None = 42,
     layer_path: str | None = None,
     calibration_batches: Iterable[Mapping[str, torch.Tensor]] | None = None,
+    *,
+    progress_callback: ProgressCallback | None = None,
 ) -> nn.Module:
     """Simulate GPTQ or AWQ with BOS samples or native model forward inputs.
 
     Speech models require preprocessed audio in `calibration_batches`.
+    If provided, `progress_callback` receives calibration and block progress updates.
     """
     if method not in ("dreamquant", "dreamawq"):
         raise ValueError(f"method must be 'dreamquant' or 'dreamawq', got {method!r}")
@@ -201,6 +205,7 @@ def quantize_model_dream(
     layer_runs = calibration_layers(
         model, tokenizer, calibration_batches, layer_path=layer_path,
         n_dreams=n_dreams, seq_len=seq_len, batch_size=batch_size, seed=seed,
+        progress_callback=progress_callback, progress_phase="Quantizing blocks",
     )
 
     quantized_count = 0

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Mapping
+from time import monotonic
 
 import torch
 
 from dream_subspace.architecture import is_hybrid_qwen, is_speech_model, speech_layers
 from dream_subspace.bos import get_decoder_layers, sample_bos_dreams
+from dream_subspace.progress import ProgressCallback, ProgressUpdate
 
 
 class _StopCalibration(Exception):
@@ -72,14 +74,42 @@ def _text_batches(model, tokenizer, n_dreams, seq_len, batch_size, seed):
         yield {"input_ids": torch.stack([row[:width] for row in rows]), "use_cache": False}
 
 
+def _native_layer_runs(model, layers, inputs, device):
+    # Hybrid blocks can receive distinct masks or embeddings from the parent.
+    # Speech decoders also depend on the current encoder state.
+    def stop_after(*_):
+        raise _StopCalibration
+
+    def replay(layer, batch):
+        kwargs = _move(batch, device)
+        _run_until(model, layer.register_forward_hook(stop_after), kwargs)
+
+    for layer in layers:
+        yield layer, [lambda batch=batch, layer=layer: replay(layer, batch) for batch in inputs]
+
+
+def _captured_layer_runs(layers, captured, device, repair_nonfinite):
+    for i, layer in enumerate(layers):
+        def run(args, kwargs, layer=layer):
+            return layer(*_move(args, device), **_move(kwargs, device))
+
+        yield layer, [lambda args=args, kwargs=kwargs, run=run: run(args, kwargs)
+                      for args, kwargs in captured]
+        if i + 1 < len(layers):
+            captured = list(_advance(layer, captured, device, repair_nonfinite))
+
+
 def calibration_layers(model, tokenizer, calibration_batches, *, layer_path,
-                       n_dreams, seq_len, batch_size, seed, repair_nonfinite=False):
+                       n_dreams, seq_len, batch_size, seed, repair_nonfinite=False,
+                       progress_callback: ProgressCallback | None = None, progress_phase="Processing blocks"):
     """Yield blocks and one callback per calibration input, in execution order."""
     speech = is_speech_model(model)
     if speech and calibration_batches is None:
         raise ValueError("Speech calibration needs audio inputs in calibration_batches")
     layers = (speech_layers(model) if speech and layer_path is None
               else tuple(get_decoder_layers(model, layer_path=layer_path)))
+    if progress_callback is not None:
+        progress_callback(ProgressUpdate("Preparing calibration data"))
     batches = (_text_batches(model, tokenizer, n_dreams, seq_len, batch_size, seed)
                if calibration_batches is None else calibration_batches)
     device = next(model.parameters()).device
@@ -98,25 +128,19 @@ def calibration_layers(model, tokenizer, calibration_batches, *, layer_path,
         raise ValueError("Provide at least one calibration batch")
 
     if calibration_batches is not None or is_hybrid_qwen(model):
-        # A hybrid layer can receive its own attention mask, embeddings and cache
-        # args from the parent. Speech decoders also depend on current encoder state.
-        def stop_after(*_):
-            raise _StopCalibration
+        layer_runs = _native_layer_runs(model, layers, inputs, device)
+    else:
+        captured = _capture_first(model, layers[0], inputs, device)
+        layer_runs = _captured_layer_runs(layers, captured, device, repair_nonfinite)
 
-        def replay(layer, batch):
-            kwargs = _move(batch, device)
-            _run_until(model, layer.register_forward_hook(stop_after), kwargs)
-
-        for layer in layers:
-            yield layer, [lambda batch=batch, layer=layer: replay(layer, batch) for batch in inputs]
+    if progress_callback is None:
+        yield from layer_runs
         return
 
-    captured = _capture_first(model, layers[0], inputs, device)
-    for i, layer in enumerate(layers):
-        def run(args, kwargs, layer=layer):
-            return layer(*_move(args, device), **_move(kwargs, device))
-
-        yield layer, [lambda args=args, kwargs=kwargs, run=run: run(args, kwargs)
-                      for args, kwargs in captured]
-        if i + 1 < len(layers):
-            captured = list(_advance(layer, captured, device, repair_nonfinite))
+    total = len(layers)
+    progress_callback(ProgressUpdate(progress_phase, total=total))
+    started = monotonic()
+    for completed, layer_run in enumerate(layer_runs, start=1):
+        yield layer_run
+        remaining = (monotonic() - started) / completed * (total - completed)
+        progress_callback(ProgressUpdate(progress_phase, completed, total, remaining))

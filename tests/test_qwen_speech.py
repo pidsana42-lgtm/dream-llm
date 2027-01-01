@@ -253,7 +253,7 @@ def write_wav(path, samples):
         wav.writeframes(pcm.numpy().astype("<i2").tobytes())
 
 
-def test_ctc_cli_checkpoints_from_pcm_wav(tmp_path):
+def test_ctc_cli_checkpoints_from_pcm_wav(tmp_path, capsys):
     model, _ = ctc("Wav2Vec2", hidden_size=64)
     extractor = hf.Wav2Vec2FeatureExtractor(sampling_rate=16000)
     model_path = tmp_path / "model"
@@ -270,10 +270,22 @@ def test_ctc_cli_checkpoints_from_pcm_wav(tmp_path):
     args = ["--model", str(model_path), "--audio", str(path), "--group-size", "16"]
     simulated_path = tmp_path / "simulated"
     assert cli(["quant", *args, "--save", str(simulated_path)]) == 0
+    logged = capsys.readouterr().err
+    assert "Loading checkpoint...\n" in logged
+    assert "Preparing calibration data...\n" in logged
+    assert "Quantizing blocks 0/1 (0%) | ETA estimating...\n" in logged
+    assert "Quantizing blocks 1/1 (100%) | ETA 00:00\n" in logged
+    assert "Saving checkpoint...\n" in logged
+    assert "\r" not in "\n".join(line for line in logged.split("\n") if "Quantizing blocks" in line)
     simulated = hf.AutoModelForCTC.from_pretrained(simulated_path).eval()
     assert torch.isfinite(simulated(**batch).logits).all()
+    capsys.readouterr()
     packed_path = tmp_path / "packed.pt"
-    assert cli(["split", *args, "--rank", "4", "--save", str(packed_path)]) == 0
+    assert cli(["split", *args, "--rank", "4", "--no-progress", "--save", str(packed_path)]) == 0
+    logged = capsys.readouterr().err
+    assert all(phase not in logged for phase in (
+        "Loading checkpoint...", "Preparing calibration data...", "Packing blocks", "Saving checkpoint...",
+    ))
     assert torch.isfinite(load_dreamsplit_2bit(packed_path)(**batch).logits).all()
 
 

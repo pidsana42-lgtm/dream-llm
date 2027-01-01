@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from dream_subspace.bos import discover_co_input_groups, extract_bos_subspace, projection_shape, projection_weight
 from dream_subspace.architecture import has_3d_expert_parameters
 from dream_subspace.calibration import calibration_layers
+from dream_subspace.progress import ProgressCallback
 from dream_subspace.quant import fit_group_qparams_mse, gptq_apply_hinv, prepare_hinv
 from dream_subspace.triton_kernel import (
     can_use_triton_2bit,
@@ -525,10 +526,13 @@ def pack_model_dreamsplit_2bit(
     experts_only: bool = False,
     layer_path: str | None = None,
     calibration_batches: Iterable[Mapping[str, torch.Tensor]] | None = None,
+    *,
+    progress_callback: ProgressCallback | None = None,
 ) -> nn.Module:
     """Pack model projections into a bit-packed 2-bit residual and shared INT8 core.
 
     Speech models require preprocessed audio in `calibration_batches`.
+    If provided, `progress_callback` receives calibration and block progress updates.
 
     With `include_moe=True`, the experts of sparse MoE blocks are packed as well, into banks that share one
     layer-wide basis (`dream_subspace.moe_split`). Their routers stay in floating point.
@@ -541,6 +545,7 @@ def pack_model_dreamsplit_2bit(
     layer_runs = calibration_layers(
         model, tokenizer, calibration_batches, layer_path=layer_path, n_dreams=n_dreams,
         seq_len=seq_len, batch_size=batch_size, seed=seed, repair_nonfinite=True,
+        progress_callback=progress_callback, progress_phase="Packing blocks",
     )
 
     packed_count = 0
