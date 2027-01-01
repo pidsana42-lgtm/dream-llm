@@ -716,6 +716,14 @@ def save_dreamsplit_2bit(
 
     inferred_id = model_id or getattr(getattr(model, "config", None), "_name_or_path", None)
     moe_meta = moe_checkpoint_meta(model)
+    state = {key: value.detach().cpu() for key, value in model.state_dict().items()}
+    # Non-persistent buffers are derived from the config, but callers can cast
+    # them independently of the parameters (for example with model.half()).
+    derived_buffer_dtypes = {
+        name: str(buffer.dtype).removeprefix("torch.")
+        for name, buffer in model.named_buffers(remove_duplicate=False)
+        if name not in state and buffer.is_floating_point()
+    }
     payload = {
         # Dense checkpoints keep the v1 format, so older releases still read them
         "format": "dreamsplit_2bit_v2" if moe_meta else "dreamsplit_2bit_v1",
@@ -723,8 +731,10 @@ def save_dreamsplit_2bit(
         "non_packed_dtype": non_packed_dtype,
         "bases_meta": bases_meta,
         "packed_meta": packed_meta,
-        "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "state_dict": state,
     }
+    if derived_buffer_dtypes:
+        payload["derived_buffer_dtypes"] = derived_buffer_dtypes
     generation_config = getattr(model, "generation_config", None)
     config_to_json = getattr(generation_config, "to_json_string", None)
     if callable(config_to_json):
@@ -773,8 +783,8 @@ def load_dreamsplit_2bit(
         cfg = AutoConfig.from_pretrained(model_id)
         model = auto_model_class(cfg).from_config(cfg)
 
-    # Cast ONLY non-packed floating-point parameters (embeddings, norms, lm_head) to saved dtype,
-    # preserving FP32 buffers such as RoPE inv_freq so rotary embeddings stay bit-exact!
+    # Cast non-packed floating-point parameters first. Older checkpoints use
+    # the skeleton's native buffer dtypes.
     if saved_dtype is not None:
         for p in model.parameters():
             if p.is_floating_point():
@@ -801,6 +811,12 @@ def load_dreamsplit_2bit(
         _set_submodule(model, mod_path, packed)
 
     model.load_state_dict(payload["state_dict"], strict=True)
+    derived_buffer_dtypes = payload.get("derived_buffer_dtypes", {})
+    if derived_buffer_dtypes:
+        for name, buffer in model.named_buffers(remove_duplicate=False):
+            dtype = _DTYPE_MAP.get(derived_buffer_dtypes.get(name))
+            if dtype is not None and buffer.dtype != dtype:
+                buffer.data = buffer.data.to(dtype)
     if "generation_config" in payload:
         from transformers import GenerationConfig
 

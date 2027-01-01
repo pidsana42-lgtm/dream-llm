@@ -127,6 +127,27 @@ def test_qwen_hybrid_packing_and_generation(family, wrapper, tmp_path):
 
 
 
+def test_packed_reload_preserves_explicitly_cast_rotary_buffers(tmp_path):
+    torch.manual_seed(19)
+    config = qwen_config("Qwen4Moe", wrapper=True)
+    model = auto_model_class(config).from_config(config).half().eval()
+    pack_model_dreamsplit_2bit(
+        model, Tokenizer(), rank=4, group_size=16, min_dim=4,
+        n_dreams=2, seq_len=6, batch_size=2, include_moe=True,
+    )
+    ids = torch.tensor([[1, 4, 5, 6, 7]])
+    expected = model(ids, use_cache=False).logits
+    config_path = tmp_path / "config"
+    config.save_pretrained(config_path)
+    checkpoint = tmp_path / "packed.pt"
+    save_dreamsplit_2bit(model, checkpoint, model_id=str(config_path))
+    restored = load_dreamsplit_2bit(checkpoint)
+    rotary = "model.language_model.rotary_emb.inv_freq"
+    assert model.get_buffer(rotary).dtype == torch.float16
+    torch.testing.assert_close(restored.get_buffer(rotary), model.get_buffer(rotary), atol=0, rtol=0)
+    torch.testing.assert_close(restored(ids, use_cache=False).logits, expected, atol=0, rtol=0)
+
+
 def test_bos_only_calibration_accepts_one_token():
     model = hf.GPT2LMHeadModel(hf.GPT2Config(vocab_size=48, n_embd=16, n_head=2, n_layer=1))
     dreams = sample_bos_dreams(model, Tokenizer(), n_seqs=2, seq_len=1)
