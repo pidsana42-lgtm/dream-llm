@@ -1,25 +1,31 @@
-"""dream — Unified Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs."""
+"""Dream Subspace tools for model-generated calibration and LLM subspaces."""
 
-__version__ = "0.4.1"
+__version__ = "0.6.0rc1"
 
-from dream.bos import (
+from dream_subspace.bos import (
+    BOSBasis,
+    collect_layer_bos_bases,
+    extract_bos_subspace_dual_gram,
     collect_layer_hessians,
     discover_co_input_groups,
     extract_bos_subspace,
     get_decoder_layers,
+    discover_decoder_projections,
+    projection_shape,
+    projection_weight,
     resolve_bos_token_id,
     sample_bos_dreams,
 )
-from dream.generate import clear_fast_generate_cache, fast_generate
-from dream.moe_split import RealPacked2BitSharedCoreMoE, SharedCoreMoEBlock, SharedCoreMoEExperts
-from dream.nullspace import (
+from dream_subspace.generate import clear_fast_generate_cache, fast_generate
+from dream_subspace.moe_split import RealPacked2BitSharedCoreMoE, SharedCoreMoEBlock, SharedCoreMoEExperts
+from dream_subspace.nullspace import (
     NullspaceOptimizerWrapper,
     NullspaceProjector,
     attach_nullspace_gradient_hooks,
 )
-from dream.quant import awq_quantize_matrix, gptq_quantize_matrix, quantize_model_dream
-from dream.sidefile import compress_delta_sidefile
-from dream.split import (
+from dream_subspace.quant import awq_quantize_matrix, gptq_quantize_matrix, quantize_model_dream
+from dream_subspace.sidefile import apply_restore_sidefile, compress_delta_sidefile, make_restore_sidefile
+from dream_subspace.split import (
     RealPacked2BitLinear,
     SharedInt8Basis,
     compress_dreamsplit,
@@ -32,16 +38,22 @@ from dream.split import (
     save_dreamsplit_2bit,
     save_packed_2bit,
 )
-from dream.triton_kernel import TRITON_AVAILABLE, triton_2bit_linear, triton_moe_2bit_shared_core_forward
-from dream.walk import BatchedDreamWalkContext, DreamWalkContext, apply_dreamwalk_noise
-from dream.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
+from dream_subspace.triton_kernel import TRITON_AVAILABLE, triton_2bit_linear, triton_moe_2bit_shared_core_forward
+from dream_subspace.walk import BatchedDreamWalkContext, DreamWalkContext, apply_dreamwalk_noise
+from dream_subspace.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
 
 __all__ = [
     "__version__",
     "get_decoder_layers",
+    "discover_decoder_projections",
+    "projection_shape",
+    "projection_weight",
     "discover_co_input_groups",
     "resolve_bos_token_id",
     "sample_bos_dreams",
+    "BOSBasis",
+    "collect_layer_bos_bases",
+    "extract_bos_subspace_dual_gram",
     "collect_layer_hessians",
     "extract_bos_subspace",
     "NullspaceProjector",
@@ -75,4 +87,6 @@ __all__ = [
     "prune_matrix_wanda",
     "dreamsplit_prune_matrix",
     "compress_delta_sidefile",
+    "make_restore_sidefile",
+    "apply_restore_sidefile",
 ]

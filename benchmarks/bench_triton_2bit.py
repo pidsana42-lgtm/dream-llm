@@ -24,9 +24,9 @@ import traceback
 import torch
 import torch.nn as nn
 
-import dream
-from dream.split import RealPacked2BitLinear, SharedInt8Basis
-from dream.triton_kernel import TRITON_AVAILABLE, _plan_gemv, can_use_triton_2bit, triton_2bit_linear
+import dream_subspace
+from dream_subspace.split import RealPacked2BitLinear, SharedInt8Basis
+from dream_subspace.triton_kernel import TRITON_AVAILABLE, _plan_gemv, can_use_triton_2bit, triton_2bit_linear
 
 MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
 PROMPT = "Write a clean Python function `merge_intervals(intervals)` that merges overlapping intervals."
@@ -376,12 +376,12 @@ def main():
     assert torch.cuda.is_available(), "CUDA GPU required to benchmark Triton kernel."
     assert TRITON_AVAILABLE, "Triton must be installed."
     gpu_name = torch.cuda.get_device_name(0)
-    print(f"=== dream-llm v{dream.__version__} Fused Triton 2-Bit Benchmark on {gpu_name} (torch {torch.__version__}) ===")
+    print(f"=== dream-subspace v{dream_subspace.__version__} Fused Triton 2-Bit Benchmark on {gpu_name} (torch {torch.__version__}) ===")
 
     check_parity()
     results = {
         "gpu": gpu_name,
-        "version": dream.__version__,
+        "version": dream_subspace.__version__,
         "torch": torch.__version__,
         "layer_benchmarks": bench_layers(),
         "co_input_groups": bench_groups(),

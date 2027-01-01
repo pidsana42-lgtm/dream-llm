@@ -2,7 +2,7 @@
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from dream import (
+from dream_subspace import (
     NullspaceOptimizerWrapper,
     collect_layer_hessians,
     extract_bos_subspace,

@@ -25,9 +25,9 @@ import torch
 import torch.nn.functional as F
 from bench_triton_2bit import bench_ms, compiled_tok_s, generate_tok_s, make_decode_step, make_static_cache, static_decode  # noqa: F401
 
-import dream
-import dream.triton_kernel as tk
-from dream.moe_split import RealPacked2BitSharedCoreMoE, SharedCoreMoEExperts
+import dream_subspace
+import dream_subspace.triton_kernel as tk
+from dream_subspace.moe_split import RealPacked2BitSharedCoreMoE, SharedCoreMoEExperts
 
 DEFAULT_MODEL = "ibm-granite/granite-3.1-1b-a400m-instruct"
 PROMPT = "Write a clean Python function `merge_intervals(intervals)` that merges overlapping intervals."
@@ -230,14 +230,14 @@ def bench_e2e(model_id: str, ppl_tokens: int, n_dreams: int, rank: int, save: st
     report("fp16", "FP16 eager")
 
     t0 = time.perf_counter()
-    dream.compress_dreamsplit(model, tok, rank=rank, n_dreams=n_dreams, include_moe=True, experts_only=experts_only)
+    dream_subspace.compress_dreamsplit(model, tok, rank=rank, n_dreams=n_dreams, include_moe=True, experts_only=experts_only)
     res["compress_s"] = round(time.perf_counter() - t0, 1)
     assert any(isinstance(m, SharedCoreMoEExperts) for m in model.modules()), "No MoE block was packed"
     res["triton_2bit_tok_s"] = generate_tok_s(model, inp)
     res["triton_2bit_vram_mb"] = vram_mb()
     report("triton_2bit", "Shared-core MoE 2-bit eager")
     if save:
-        dream.save_packed_2bit(model, save, model_id=model_id)
+        dream_subspace.save_packed_2bit(model, save, model_id=model_id)
         res["checkpoint_mb"] = round(os.path.getsize(save) / 1e6, 1)
     tps, error = compiled_tok_s(model, inp, "Shared-core MoE 2-bit compiled")
     res["triton_2bit_compiled_tok_s"] = tps
@@ -272,9 +272,9 @@ def main():
     assert torch.cuda.is_available(), "CUDA GPU required to benchmark the Triton kernel."
     assert tk.TRITON_AVAILABLE, "Triton must be installed."
     gpu = torch.cuda.get_device_name(0)
-    print(f"=== dream-llm v{dream.__version__} Shared-Core MoE 2-Bit Benchmark on {gpu} (torch {torch.__version__}) ===")
+    print(f"=== dream-subspace v{dream_subspace.__version__} Shared-Core MoE 2-Bit Benchmark on {gpu} (torch {torch.__version__}) ===")
 
-    results = {"gpu": gpu, "version": dream.__version__, "torch": torch.__version__}
+    results = {"gpu": gpu, "version": dream_subspace.__version__, "torch": torch.__version__}
 
     def write():
         with open(args.out, "w") as f:

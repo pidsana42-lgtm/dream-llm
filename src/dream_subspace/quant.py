@@ -1,7 +1,12 @@
 """DreamQuant-BOS (Zero-Data GPTQ) & DreamAWQ-BOS (Zero-Data AWQ).
 
-Replaces biased external calibration corpora (WikiText-2 / C4) with unconditional <BOS>
-self-excavated activations across both Hessian-based OBS (GPTQ) and activation-aware scaling (AWQ).
+Uses unconditional <BOS> activations for Hessian-based OBS (GPTQ) and
+activation-aware scaling (AWQ) without external calibration text.
+
+Reference code and notices are listed in THIRD_PARTY_NOTICES.md. The GPTQ
+update has been modified here for standalone matrix quantization, damped
+Cholesky retries, and group scaling. The AWQ search here uses a Hessian-based
+matrix objective and a different grid.
 """
 from __future__ import annotations
 
@@ -11,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dream.bos import discover_co_input_groups, get_decoder_layers, sample_bos_dreams
+from dream_subspace.bos import discover_co_input_groups, get_decoder_layers, projection_shape, projection_weight, sample_bos_dreams
 
 
 def fit_group_qparams_mse(W_blk: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -180,6 +185,7 @@ def quantize_model_dream(
     batch_size: int = 8,
     min_dim: int = 64,
     seed: int | None = 42,
+    layer_path: str | None = None,
 ) -> nn.Module:
     """In-place zero-data layer-by-layer quantization via DreamQuant-BOS (`gptq`) or DreamAWQ-BOS (`dreamawq`)."""
     if method not in ("dreamquant", "dreamawq"):
@@ -191,7 +197,7 @@ def quantize_model_dream(
         model, tokenizer, n_seqs=n_dreams, seq_len=seq_len, batch_size=min(16, n_dreams), seed=seed
     )
 
-    layers = get_decoder_layers(model)
+    layers = get_decoder_layers(model, layer_path=layer_path)
     captured = []
 
     def to_dev(obj, dev):
@@ -243,7 +249,7 @@ def quantize_model_dream(
     for layer in layers:
         if any(p.ndim == 3 for p in layer.parameters()):
             has_3d_experts = True
-        targets = [(n, m) for n, m in layer.named_modules() if isinstance(m, nn.Linear) and min(m.in_features, m.out_features) >= min_dim]
+        targets = [(n, m) for n, m in layer.named_modules() if (sh := projection_shape(m)) is not None and min(sh) >= min_dim and not ("router" in n.lower() or n.lower().endswith(".gate") or n.lower() == "gate")]
         if not targets:
             continue
         name_to_mod = dict(targets)
@@ -286,15 +292,15 @@ def quantize_model_dream(
                 Hinv, dead, perm, invperm = prepare_hinv(H_sc, bits=bits, actorder=True)
                 for pn in pnames:
                     mod = name_to_mod[pn]
-                    Q = gptq_apply_hinv(mod.weight.data, Hinv, dead, perm, invperm, bits=bits, group_size=group_size)
-                    mod.weight.data.copy_(Q.to(dtype))
+                    Q = gptq_apply_hinv(projection_weight(mod).detach(), Hinv, dead, perm, invperm, bits=bits, group_size=group_size)
+                    projection_weight(mod).copy_(Q.to(mod.weight.dtype))
                     quantized_count += 1
             else:
                 s_vec = abs_acc.pop(gid) / c
                 for pn in pnames:
                     mod = name_to_mod[pn]
-                    Q = awq_quantize_matrix(mod.weight.data, H, s_vec, bits=bits, group_size=group_size)
-                    mod.weight.data.copy_(Q.to(dtype))
+                    Q = awq_quantize_matrix(projection_weight(mod).detach(), H, s_vec, bits=bits, group_size=group_size)
+                    projection_weight(mod).copy_(Q.to(mod.weight.dtype))
                     quantized_count += 1
 
         new_cap = []
@@ -309,7 +315,7 @@ def quantize_model_dream(
     if quantized_count == 0:
         raise RuntimeError(
             f"quantize_model_dream quantized 0 layers on {type(model).__name__} (min_dim={min_dim}). "
-            "Only standard nn.Linear projections are supported (legacy GPT-2 Conv1D layers are not supported)."
+            "Supported projections are standard nn.Linear and Hugging Face Conv1D."
         )
     if skipped_unrouted > 0 or has_3d_experts:
         warnings.warn(

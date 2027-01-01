@@ -183,6 +183,16 @@ def _fused_2bit_gemv(
 
 if TRITON_AVAILABLE:  # pragma: no cover - executed on CUDA GPUs
     _fused_2bit_gemv_kernel = triton.jit(_fused_2bit_gemv)
+
+    @lru_cache(maxsize=None)
+    def _dense_autotuner(device_index):
+        # One tuning cache per GPU. The kernel overwrites all output elements each run.
+        return triton.autotune(
+            configs=[triton.Config({}, num_warps=w) for w in (1, 2, 4, 8)],
+            key=["M", "d_out", "stride_n", "d_x", "n_groups", "groups_per_split",
+                 "rank", "LANES", "WORDS_PER_GROUP", "BLOCK_N", "CORE_UNROLL",
+                 "HAS_BIAS", "HAS_CORE"],
+        )(_fused_2bit_gemv_kernel)
 else:
     _fused_2bit_gemv_kernel = None
 
@@ -209,7 +219,7 @@ def _plan_gemv(
 ) -> _GemvPlan:
     """Choose the launch parameters for one layer shape (cached: runs once per shape).
 
-    Each program is a single warp. 32 rows of int32 words are exactly one 128-byte line per load, and
+    The legacy/capture fallback uses a single warp; eager CUDA tunes warp count. 32 rows of int32 words are exactly one 128-byte line per load, and
     keep enough warps in flight on narrow layers. Wide layers use 64 rows, which halves the number of
     activation loads. Split-K is off: on a T4 it made `k_proj` slower (0.077 -> 0.123 ms).
     """
@@ -249,7 +259,11 @@ def _launch_gemv(
     rank = A_q.shape[0] if has_core else 1
 
     # Pointers of disabled features are never dereferenced; `out` just stands in for them.
-    _fused_2bit_gemv_kernel[(plan.grid_n, m_rows, split)](
+    # First-time tuning can synchronize; never benchmark inside CUDA graph capture.
+    tune = TRITON_AVAILABLE and x.is_cuda and not torch.cuda.is_current_stream_capturing()
+    kernel = _dense_autotuner(x.device.index) if tune else _fused_2bit_gemv_kernel
+    launch_options = {} if tune else {"num_warps": 1}
+    kernel[(plan.grid_n, m_rows, split)](
         x_2d,
         qweight,
         scales,
@@ -272,7 +286,7 @@ def _launch_gemv(
         CORE_UNROLL=min(8, rank & -rank),
         HAS_BIAS=has_bias,
         HAS_CORE=has_core,
-        num_warps=1,
+        **launch_options,
     )
     if split > 1:
         out = out.sum(dim=0).to(x.dtype)
@@ -321,7 +335,7 @@ def _fused_op_impl(
 HAS_CUSTOM_OP = hasattr(torch.library, "custom_op")
 if HAS_CUSTOM_OP:
     _fused_op = torch.library.custom_op(
-        "dream_llm::fused_2bit_linear",
+        "dream_subspace::fused_2bit_linear",
         _fused_op_impl,
         mutates_args=(),
         schema=(
@@ -384,7 +398,7 @@ def triton_2bit_linear(
     if scales.shape[1] % ROW_ALIGN or scales.shape[1] < d_out:
         raise ValueError("Buffers are not in the coalesced layout; convert them with `to_triton_layout` first.")
     if torch.compiler.is_compiling():
-        return torch.ops.dream_llm.fused_2bit_linear(
+        return torch.ops.dream_subspace.fused_2bit_linear(
             x, qweight, scales, zeros, bias, z, A_q, A_s, d_out, group_size
         )
     return _launch_gemv(x, qweight, scales, zeros, bias, z, A_q, A_s, d_out, group_size, block_n, split_k)
@@ -472,6 +486,15 @@ def _fused_moe_2bit_gemv(
 
 if TRITON_AVAILABLE:  # pragma: no cover - executed on CUDA GPUs
     _fused_moe_2bit_gemv_kernel = triton.jit(_fused_moe_2bit_gemv)
+
+    @lru_cache(maxsize=None)
+    def _moe_autotuner(device_index):
+        return triton.autotune(
+            configs=[triton.Config({}, num_warps=w) for w in (1, 2, 4, 8)],
+            key=["top_k", "n_experts", "d_out", "stride_n", "d_x", "n_groups",
+                 "rank", "WORDS_PER_GROUP", "BLOCK_N", "CORE_UNROLL",
+                 "X_PER_EXPERT", "HAS_WEIGHTS"],
+        )(_fused_moe_2bit_gemv_kernel)
 else:
     _fused_moe_2bit_gemv_kernel = None
 
@@ -494,7 +517,10 @@ def _launch_moe(
     plan = _plan_gemv(d_out, n_groups, group_size, block_n)
     out = torch.empty((m_rows, top_k, d_out), device=x.device, dtype=torch.float32 if reduce else x.dtype)
 
-    _fused_moe_2bit_gemv_kernel[(plan.grid_n, top_k, m_rows)](
+    tune = TRITON_AVAILABLE and x.is_cuda and not torch.cuda.is_current_stream_capturing()
+    kernel = _moe_autotuner(x.device.index) if tune else _fused_moe_2bit_gemv_kernel
+    launch_options = {} if tune else {"num_warps": 1}
+    kernel[(plan.grid_n, top_k, m_rows)](
         x_2d,
         z.reshape(-1, rank).contiguous(),
         expert_ids.contiguous(),
@@ -517,7 +543,7 @@ def _launch_moe(
         CORE_UNROLL=min(8, rank & -rank),
         X_PER_EXPERT=x.ndim == 3,
         HAS_WEIGHTS=reduce,
-        num_warps=1,
+        **launch_options,
     )
     # A program per (token, expert) keeps enough warps in flight at M=1. Reducing over the experts inside
     # the kernel would leave top_k times fewer, so the weighted fp32 partials are summed here instead.
@@ -591,7 +617,7 @@ def _moe_op_impl(
 
 if HAS_CUSTOM_OP:
     _moe_op = torch.library.custom_op(
-        "dream_llm::moe_2bit_shared_core",
+        "dream_subspace::moe_2bit_shared_core",
         _moe_op_impl,
         mutates_args=(),
         schema=(
@@ -675,7 +701,7 @@ def triton_moe_2bit_shared_core_forward(
     if _needs_grad(x, z, topk_weights):
         return _pytorch_moe(*args)
     if torch.compiler.is_compiling() and HAS_CUSTOM_OP:
-        return torch.ops.dream_llm.moe_2bit_shared_core(*args)
+        return torch.ops.dream_subspace.moe_2bit_shared_core(*args)
     if use_triton and not torch.compiler.is_compiling() and can_use_triton_moe(x, expert_ids, W_q):
         return _launch_moe(*args)
     return _pytorch_moe(*args)

@@ -17,9 +17,9 @@ from typing import Iterable
 import torch
 import torch.nn as nn
 
-from dream.moe_split import RealPacked2BitSharedCoreMoE
-from dream.split import RealPacked2BitLinear
-from dream.triton_kernel import MAX_TRITON_ROWS
+from dream_subspace.moe_split import RealPacked2BitSharedCoreMoE
+from dream_subspace.split import RealPacked2BitLinear
+from dream_subspace.triton_kernel import MAX_TRITON_ROWS
 
 _CACHE_ROUND = 256  # cache lengths are rounded up to this multiple, so similar requests share one graph
 _EOS_CHECK_EVERY = 16  # reading a stop flag synchronizes CPU and GPU, so it is not done on every token

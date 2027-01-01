@@ -18,10 +18,10 @@ import torch.nn as nn
 import torch.nn.functional as F
 from test_triton_fused import _FakeKernel, _FakeTL, _rel
 
-import dream
-import dream.moe_split as moe
-import dream.triton_kernel as tk
-from dream.moe_split import RealPacked2BitSharedCoreMoE, SharedCoreMoEBlock, SharedCoreMoEExperts
+import dream_subspace
+import dream_subspace.moe_split as moe
+import dream_subspace.triton_kernel as tk
+from dream_subspace.moe_split import RealPacked2BitSharedCoreMoE, SharedCoreMoEBlock, SharedCoreMoEExperts
 
 needs_custom_op = pytest.mark.skipif(not tk.HAS_CUSTOM_OP, reason="torch.library.custom_op requires PyTorch >= 2.4")
 
@@ -248,7 +248,7 @@ def test_packed_bank_is_as_accurate_as_simulated_dreamsplit_moe():
     W, x = torch.randn(5, 48, 128) * 0.02, _spiked_inputs(1024, 128)
     H = 2 / len(x) * x.T @ x
     bank = RealPacked2BitSharedCoreMoE.from_float(W, H, rank=16)
-    simulated, _ = dream.dreamsplit_quantize_moe_experts(W, H, rank=16)
+    simulated, _ = dream_subspace.dreamsplit_quantize_moe_experts(W, H, rank=16)
     y = x @ W.transpose(1, 2)
     err, err_sim = (_rel(x @ w.transpose(1, 2), y) for w in (bank.dequantize(), simulated))
     assert err < 1.1 * err_sim and err < 0.1, (err, err_sim)
@@ -446,7 +446,7 @@ class Tok:
 
 def _compress(model, **kw):
     kw = {"rank": 16, "group_size": 32, "n_dreams": 4, "seq_len": 24, "include_moe": True, **kw}
-    return dream.compress_dreamsplit(model, Tok(), **kw)
+    return dream_subspace.compress_dreamsplit(model, Tok(), **kw)
 
 
 def _packed_experts(model):
@@ -496,10 +496,10 @@ def test_compressed_model_end_to_end(name, tmp_path, moe_cpu):
 
     # Checkpoint
     path = tmp_path / "moe.pt"
-    dream.save_packed_2bit(model, path)
+    dream_subspace.save_packed_2bit(model, path)
     payload = torch.load(path, weights_only=True)
     assert payload["format"] == "dreamsplit_2bit_v2" and len(payload["moe_meta"]) == 2
-    loaded = dream.load_packed_2bit(Model(make, seed=1), path)
+    loaded = dream_subspace.load_packed_2bit(Model(make, seed=1), path)
     assert set(loaded.state_dict()) == set(model.state_dict())
     assert all(torch.equal(v, model.state_dict()[k]) for k, v in loaded.state_dict().items())
     out_types = [type(m.model.layers[0].mlp(torch.randn(1, 2, DIM))) for m in (loaded, Model(make))]
@@ -587,7 +587,7 @@ def test_router_linear_is_never_packed():
     model = Model(BLOCKS["qwen3_4x"], n_layers=1)
     _compress(model, min_dim=2)
     assert type(model.model.layers[0].mlp.gate) is nn.Linear
-    assert isinstance(model.model.layers[0].attn, dream.RealPacked2BitLinear)
+    assert isinstance(model.model.layers[0].attn, dream_subspace.RealPacked2BitLinear)
 
 
 # --- torch.compile --------------------------------------------------------------------------------

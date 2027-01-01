@@ -15,7 +15,7 @@ import bench_triton_2bit as bench  # noqa: E402
 import torch  # noqa: E402
 from transformers import Qwen2Config, Qwen2ForCausalLM  # noqa: E402
 
-import dream.split as split_mod  # noqa: E402
+import dream_subspace.split as split_mod  # noqa: E402
 
 
 def tiny_qwen2():
@@ -31,7 +31,7 @@ def trace_cuda_branch_on_cpu():
     """Take the Triton branch; at run time the custom op falls back to its PyTorch reference."""
 
     def gemv(x, qweight, scales, zeros, d_out, group_size, bias=None, z=None, A_q=None, A_s=None):
-        return torch.ops.dream_llm.fused_2bit_linear(
+        return torch.ops.dream_subspace.fused_2bit_linear(
             x, qweight, scales, zeros, bias, z, A_q, A_s, d_out, group_size
         )
 

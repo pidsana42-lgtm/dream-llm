@@ -7,8 +7,8 @@ import torch
 
 transformers = pytest.importorskip("transformers")
 
-import dream.generate as gen  # noqa: E402
-from dream import (  # noqa: E402
+import dream_subspace.generate as gen  # noqa: E402
+from dream_subspace import (  # noqa: E402
     clear_fast_generate_cache,
     extract_bos_subspace,
     fast_generate,
