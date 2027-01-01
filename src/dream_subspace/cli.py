@@ -1,4 +1,4 @@
-"""Command-line interface for the `dream-llm` package."""
+"""Command-line interface for Dream Subspace."""
 from __future__ import annotations
 
 import argparse
@@ -7,17 +7,17 @@ import sys
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from dream import __version__
-from dream.quant import quantize_model_dream
-from dream.split import pack_model_dreamsplit_2bit, save_dreamsplit_2bit
+from dream_subspace import __version__
+from dream_subspace.quant import quantize_model_dream
+from dream_subspace.split import pack_model_dreamsplit_2bit, save_dreamsplit_2bit
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="dream",
-        description="dream-llm: Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs",
+        prog="dream-subspace",
+        description="Dream Subspace: model-generated calibration and LLM subspace tools",
     )
-    parser.add_argument("--version", action="version", version=f"dream-llm {__version__}")
+    parser.add_argument("--version", action="version", version=f"dream-subspace {__version__}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_q = sub.add_parser("quant", help="Zero-data DreamQuant-BOS or DreamAWQ-BOS (simulated quantization)")

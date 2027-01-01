@@ -19,9 +19,9 @@ import pytest
 import torch
 import torch.nn as nn
 
-import dream.split as split_mod
-import dream.triton_kernel as tk
-from dream.split import (
+import dream_subspace.split as split_mod
+import dream_subspace.triton_kernel as tk
+from dream_subspace.split import (
     RealPacked2BitLinear,
     SharedInt8Basis,
     load_dreamsplit_2bit,
@@ -542,7 +542,7 @@ def traceable_triton(monkeypatch):
     """Trace the CUDA branch on CPU; at run time the custom op falls back to its PyTorch reference."""
 
     def gemv(x, qweight, scales, zeros, d_out, group_size, bias=None, z=None, A_q=None, A_s=None):
-        return torch.ops.dream_llm.fused_2bit_linear(
+        return torch.ops.dream_subspace.fused_2bit_linear(
             x, qweight, scales, zeros, bias, z, A_q, A_s, d_out, group_size
         )
 

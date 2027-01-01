@@ -11,7 +11,7 @@ import json
 import torch
 from torch import nn
 
-from dream.quant import gptq_quantize_matrix
+from dream_subspace.quant import gptq_quantize_matrix
 
 
 @torch.no_grad()

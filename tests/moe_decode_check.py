@@ -15,8 +15,8 @@ import bench_moe_2bit as bench  # noqa: E402
 import torch  # noqa: E402
 from transformers import GraniteMoeConfig, GraniteMoeForCausalLM  # noqa: E402
 
-import dream  # noqa: E402
-from dream.moe_split import SharedCoreMoEExperts  # noqa: E402
+import dream_subspace  # noqa: E402
+from dream_subspace.moe_split import SharedCoreMoEExperts  # noqa: E402
 
 CONFIG = GraniteMoeConfig(
     vocab_size=97, hidden_size=64, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
@@ -32,13 +32,13 @@ class Tok:
 def main():
     torch.manual_seed(0)
     model = GraniteMoeForCausalLM(CONFIG).eval()
-    dream.compress_dreamsplit(model, Tok(), rank=8, group_size=64, n_dreams=4, seq_len=16, include_moe=True)
+    dream_subspace.compress_dreamsplit(model, Tok(), rank=8, group_size=64, n_dreams=4, seq_len=16, include_moe=True)
     assert sum(isinstance(m, SharedCoreMoEExperts) for m in model.modules()) == 2
     ids = torch.randint(0, 97, (1, 20))
 
     with tempfile.TemporaryDirectory() as tmp:
-        dream.save_packed_2bit(model, f"{tmp}/m.pt")
-        loaded = dream.load_packed_2bit(GraniteMoeForCausalLM(CONFIG), f"{tmp}/m.pt")
+        dream_subspace.save_packed_2bit(model, f"{tmp}/m.pt")
+        loaded = dream_subspace.load_packed_2bit(GraniteMoeForCausalLM(CONFIG), f"{tmp}/m.pt")
     assert torch.equal(loaded(ids).logits, model(ids).logits)
 
     expected = model.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=12, do_sample=False)[:, 20:]

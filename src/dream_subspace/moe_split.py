@@ -28,9 +28,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dream.bos import extract_bos_subspace
-from dream.split import _gptq_2bit_packable, _set_submodule
-from dream.triton_kernel import ROW_ALIGN, _dequantize_coalesced, triton_moe_2bit_shared_core_forward
+from dream_subspace.bos import extract_bos_subspace
+from dream_subspace.split import _gptq_2bit_packable, _set_submodule
+from dream_subspace.triton_kernel import ROW_ALIGN, _dequantize_coalesced, triton_moe_2bit_shared_core_forward
 
 _MAX_CHUNK_ELEMENTS = 1 << 26  # weights quantized at once (256 MB per FP32 copy)
 
@@ -38,7 +38,7 @@ _MAX_CHUNK_ELEMENTS = 1 << 26  # weights quantized at once (256 MB per FP32 copy
 class RealPacked2BitSharedCoreMoE(nn.Module):
     """E expert matrices `(d_out, d_in)` in 2-bit + INT8 core, sharing one basis `U_shared`.
 
-    The buffers are always in the coalesced kernel layout (see `dream.triton_kernel`), on every device and in
+    The buffers are always in the coalesced kernel layout (see `dream_subspace.triton_kernel`), on every device and in
     checkpoints. D is d_out rounded up to a multiple of `ROW_ALIGN`:
 
         U_shared (d_in, rank) fp16    W_q (E, n_words, D) int32     scales, zeros (E, n_groups, D) fp16
@@ -354,7 +354,7 @@ def find_moe_experts(layer: nn.Module) -> dict[str, nn.Module]:
 
 
 # --------------------------------------------------------------------------------------------------
-# Compression and checkpoints (called from `dream.split`)
+# Compression and checkpoints (called from `dream_subspace.split`)
 # --------------------------------------------------------------------------------------------------
 class ExpertHessians:
     """Pre-forward hook that accumulates the two layer-wide input Hessians of a float experts module."""

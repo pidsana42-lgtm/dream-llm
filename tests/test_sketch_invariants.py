@@ -6,7 +6,7 @@ import torch
 from torch import nn
 from transformers.pytorch_utils import Conv1D
 
-from dream import NullspaceOptimizerWrapper, projection_weight
+from dream_subspace import NullspaceOptimizerWrapper, projection_weight
 
 
 @pytest.mark.parametrize("optimizer,chunk", [("SGD", 1), ("Adam", 3), ("AdamW", 256)])

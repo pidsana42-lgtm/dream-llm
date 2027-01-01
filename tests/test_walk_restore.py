@@ -4,8 +4,8 @@ import pytest
 import torch
 from torch import nn
 
-from dream import BatchedDreamWalkContext, DreamWalkContext, apply_dreamwalk_noise
-from dream import sidefile
+from dream_subspace import BatchedDreamWalkContext, DreamWalkContext, apply_dreamwalk_noise
+from dream_subspace import sidefile
 
 
 def bits_equal(a, b):

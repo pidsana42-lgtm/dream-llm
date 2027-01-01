@@ -14,7 +14,7 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
-from dream.bos import projection_weight
+from dream_subspace.bos import projection_weight
 
 
 def _walk_basis(weight, basis):

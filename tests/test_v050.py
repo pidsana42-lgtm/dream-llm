@@ -2,7 +2,7 @@ import copy
 import pytest
 import torch
 from torch import nn
-from dream import (extract_bos_subspace, extract_bos_subspace_dual_gram,
+from dream_subspace import (extract_bos_subspace, extract_bos_subspace_dual_gram,
                    collect_layer_bos_bases, NullspaceOptimizerWrapper)
 
 

@@ -10,7 +10,7 @@ Includes:
   - `pack_model_dreamsplit_2bit`: in-place compression of HuggingFace CausalLMs
   - `save_dreamsplit_2bit` & `load_dreamsplit_2bit`: complete save/reload roundtrip for packed checkpoints
   - `dreamsplit_quantize_moe_experts`: shared-<BOS>-core quantization across all E MoE experts (simulated)
-  - `include_moe=True`: real bit-packing of sparse MoE experts, see `dream.moe_split`
+  - `include_moe=True`: real bit-packing of sparse MoE experts, see `dream_subspace.moe_split`
 """
 from __future__ import annotations
 
@@ -22,9 +22,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dream.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers, projection_shape, projection_weight, sample_bos_dreams
-from dream.quant import fit_group_qparams_mse, gptq_apply_hinv, prepare_hinv
-from dream.triton_kernel import (
+from dream_subspace.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers, projection_shape, projection_weight, sample_bos_dreams
+from dream_subspace.quant import fit_group_qparams_mse, gptq_apply_hinv, prepare_hinv
+from dream_subspace.triton_kernel import (
     can_use_triton_2bit,
     from_triton_layout,
     supports_triton_layout,
@@ -179,12 +179,12 @@ class RealPacked2BitLinear(nn.Module):
     """True bit-packed 2-bit linear layer (4 weights/byte uint8) + shared INT8 <BOS> Core A @ U^T.
 
     Automatically dispatches autoregressive decoding (`M <= 16`) on CUDA GPUs to the fused Triton
-    2-bit dequant-GEMV kernel (`dream.triton_kernel`): residual, INT8 core and bias are evaluated in
+    2-bit dequant-GEMV kernel (`dream_subspace.triton_kernel`): residual, INT8 core and bias are evaluated in
     a single launch without materializing FP16 matrices in VRAM. Falls back cleanly to PyTorch on CPU/MPS
     or large prefill batches (`M > 16`, where cuBLAS GEMM amortizes unpacking).
 
     The first eager forward on a CUDA GPU with Triton converts `qweight`, `scales`, `zeros` and `A_q` IN
-    PLACE to the kernel's coalesced layout (see `dream.triton_kernel`), so no second copy stays in VRAM.
+    PLACE to the kernel's coalesced layout (see `dream_subspace.triton_kernel`), so no second copy stays in VRAM.
     `state_dict()` still emits the row-major checkpoint format (converted on the CPU), and
     `load_state_dict()` accepts it in either state.
     """
@@ -524,9 +524,9 @@ def pack_model_dreamsplit_2bit(
     """Compress a HuggingFace CausalLM in-place into REAL bit-packed 2-bit + shared INT8 <BOS> Core.
 
     With `include_moe=True`, the experts of sparse MoE blocks are packed as well, into banks that share one
-    layer-wide basis (`dream.moe_split`). Their routers stay in floating point.
+    layer-wide basis (`dream_subspace.moe_split`). Their routers stay in floating point.
     """
-    from dream.moe_split import ExpertHessians, SharedCoreMoEBlock, find_moe_experts, pack_experts
+    from dream_subspace.moe_split import ExpertHessians, SharedCoreMoEBlock, find_moe_experts, pack_experts
 
     if include_moe and group_size % 16:
         raise ValueError(f"include_moe=True needs a group_size that is a multiple of 16, got {group_size}.")
@@ -715,7 +715,7 @@ def save_dreamsplit_2bit(
     model: nn.Module, path: str | Path, model_id: str | None = None
 ) -> None:
     """Save a packed DreamSplit 2-bit model with layout metadata so `load_dreamsplit_2bit` can reconstruct it safely."""
-    from dream.moe_split import moe_checkpoint_meta
+    from dream_subspace.moe_split import moe_checkpoint_meta
 
     basis_id_map: dict[int, str] = {}
     bases_meta: dict[str, list[int]] = {}
@@ -820,7 +820,7 @@ def load_dreamsplit_2bit(
                 p.data = p.data.to(saved_dtype)
 
     if payload.get("moe_meta"):
-        from dream.moe_split import install_packed_experts
+        from dream_subspace.moe_split import install_packed_experts
 
         # Before the dense projections: a replaced block hands its shared expert over to its successor
         for mod_path, meta in payload["moe_meta"].items():

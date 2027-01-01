@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 
-from dream import NullspaceOptimizerWrapper
+from dream_subspace import NullspaceOptimizerWrapper
 
 
 def make_training_state(mode, alternate=False):

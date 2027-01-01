@@ -1,7 +1,12 @@
 """DreamQuant-BOS (Zero-Data GPTQ) & DreamAWQ-BOS (Zero-Data AWQ).
 
-Replaces biased external calibration corpora (WikiText-2 / C4) with unconditional <BOS>
-self-excavated activations across both Hessian-based OBS (GPTQ) and activation-aware scaling (AWQ).
+Uses unconditional <BOS> activations for Hessian-based OBS (GPTQ) and
+activation-aware scaling (AWQ) without external calibration text.
+
+Reference code and notices are listed in THIRD_PARTY_NOTICES.md. The GPTQ
+update has been modified here for standalone matrix quantization, damped
+Cholesky retries, and group scaling. The AWQ search here uses a Hessian-based
+matrix objective and a different grid.
 """
 from __future__ import annotations
 
@@ -11,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dream.bos import discover_co_input_groups, get_decoder_layers, projection_shape, projection_weight, sample_bos_dreams
+from dream_subspace.bos import discover_co_input_groups, get_decoder_layers, projection_shape, projection_weight, sample_bos_dreams
 
 
 def fit_group_qparams_mse(W_blk: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor]:

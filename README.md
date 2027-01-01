@@ -1,55 +1,55 @@
-# `dream-llm` — Unified Zero-Data `<BOS>` Self-Excavation & Nullspace Toolkit
+# Dream Subspace
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License notices](https://img.shields.io/badge/license-MIT%20%2B%20Apache--2.0-green.svg)](THIRD_PARTY_NOTICES.md)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
-[![PyTorch 2.1+](https://img.shields.io/badge/pytorch-2.1+-ee4c2c.svg)](https://pytorch.org/)
-[![Release: v0.5.0](https://img.shields.io/badge/release-v0.5.0-purple.svg)](https://github.com/pidsana42-lgtm/dream-llm/releases/tag/v0.5.0)
 
-**One mathematical core — unconditional `<BOS>` self-excavation — powering continual learning, RL, distillation, weight-space exploration, sub-4-bit quantization (Dense & MoE), structured pruning, and base-model recovery with zero external data.**
+Dream Subspace uses activations from model-generated text for subspace
+projection, weight-space exploration, compression, and pruning. External text
+is optional for calibration. Training, editing, and evaluation still require
+inputs appropriate to the task.
 
----
+## Core idea
 
-## Core Idea
+Seed a supported causal decoder with its beginning-of-sequence token (or the
+tokenizer's EOS fallback) and sample unconditional rollouts. For a selected
+projection, form the uncentered input second moment
+$H_{\text{BOS}} = \frac{2}{N} X_{\text{BOS}}^\top X_{\text{BOS}}$ from the
+collected activation rows.
 
-Seed any pretrained or unified LLM with **only its beginning-of-sequence token `<BOS>`** (or `<|endoftext|>` fallback) and sample $n=64$ unconditional rollouts (*self-dreams*, ~15–40 s on a single GPU). Accumulating layer input covariance $H_{\text{BOS}} = \frac{2}{N} X_{\text{BOS}}^\top X_{\text{BOS}}$ splits every linear layer's input space into two orthogonal zones:
+1. The **retained basis** $U$ contains the top $r$ eigenvectors of the calibration second moment.
+2. The **orthogonal complement** $P_\perp = I - U U^\top$ constrains selected updates or perturbations. Preservation of this measured linear subspace is separate from preservation of model behavior on downstream tasks.
 
-1. **Protected Core** $\operatorname{span}(U)$ — the top-$r$ eigenvectors of $H_{\text{BOS}}$ ($\approx 1\text{--}4\%$ of dimensions), encoding the model's dominant language, code, and reasoning manifold.
-2. **Nullspace** $P_\perp = I - U U^\top$ — the remaining $\approx 96\text{--}99\%$ orthogonal complement where gradients, exploration noise, quantization residuals, and pruning masks can operate without destroying prior capabilities.
+## Algorithms included
 
----
-
-## Algorithms Included
-
-| Module | Algorithm | Purpose | External Data |
-|---|---|---|---|
-| `dream.bos` | **`<BOS>` Self-Excavation** | Unconditional rollout sampling (`seed`-reproducible), multi-arch layer discovery (`Llama`/`Qwen`/`Mistral`/`GPT-2`/`OPT`/`GPT-NeoX`/multimodal), aliasing-safe co-input grouping, Hessian accumulation, ridge-floored subspace extraction | **Zero** |
-| `dream.nullspace` | **`DreamNull`** (SFT / GRPO / OPD) | Nullspace gradient hooks + **`NullspaceOptimizerWrapper`** enforcing exact post-step $\Delta W \leftarrow \Delta W(I - UU^\top)$ (zero leakage even under Adam/AdamW weight decay & adaptive scaling) | **Zero** |
-| `dream.walk` | **`DreamWalk`** | **`BatchedDreamWalkContext`** (zero weight mutation, low-rank forward hooks, `<15 MB` overhead, $G$ independent walks in one batch) + **`DreamWalkContext`** (exact bit-for-bit FP16/BF16 snapshot restore) | **Zero** |
-| `dream.quant` | **`DreamQuant-BOS` & `DreamAWQ-BOS`** | Zero-data 3-bit/4-bit simulated GPTQ & AWQ eliminating external calibration overfitting | **Zero** |
-| `dream.split` + `dream.moe_split` + `dream.triton_kernel` + `dream.generate` | **`DreamSplit` & `DreamSplit-MoE`** | Dual-precision **INT8 `<BOS>` Core** + **real `uint8` bit-packed 2-bit Residual** with **Fused Triton 2-Bit + INT8 Core Kernels** and **`fast_generate()`** (`StaticCache` + `torch.compile`) for both **Dense** (`Qwen2.5-3B`: `37.93 tok/s` = `2.16×` FP16 eager, `3.73×` less VRAM) and **Shared-Core MoE** (`Granite-3.1-3B-A800M`, 1,280 experts: `45.07 tok/s` = `2.59×` FP16 eager, `3.74×` less VRAM; autograd-safe, `weights_only=True` save/load) | **Zero** |
-| `dream.wanda` | **`DreamWanda-BOS` & `DreamSplit-Wanda`** | Zero-data 50% unstructured and hardware **2:4 structured pruning** with Exact Core Absorption | **Zero** |
-| `dream.sidefile` | **`DreamSide`** | 1-bit / 2-bit / 3-bit `<BOS>`-OBS delta side files for base-model recovery (`-39%` 1-bit KL) | **Zero** |
-
----
+| Module | Algorithm | Purpose |
+|---|---|---|
+| `dream_subspace.bos` | BOS calibration | Unconditional rollouts, decoder projection discovery, and basis extraction |
+| `dream_subspace.nullspace` | DreamNull (SFT / GRPO / OPD) | Gradient projection and post-step correction with a full or sketched weight anchor |
+| `dream_subspace.walk` | DreamWalk | Low-rank weight-space exploration with batched hooks or temporary weight snapshots |
+| `dream_subspace.quant` | DreamQuant-BOS and DreamAWQ-BOS | Simulated low-bit GPTQ and AWQ |
+| `dream_subspace.split`, `dream_subspace.moe_split` | DreamSplit | INT8 core and packed 2-bit residual for supported dense and MoE layouts, with optional Triton kernels |
+| `dream_subspace.wanda` | DreamWanda-BOS and DreamSplit-Wanda | 50% unstructured or 2:4 pruning |
+| `dream_subspace.sidefile` | DreamSide | Lossy OBS delta compression and a separate lossless restore format |
 
 ## Installation
 
-Pin to a tagged release for reproducibility:
+From a checkout of this release candidate:
 
 ```bash
-pip install "git+https://github.com/pidsana42-lgtm/dream-llm.git@v0.5.0"
+python -m pip install .
+dream-subspace --help
 ```
 
-Or for local development:
+For development use `python -m pip install -e ".[dev]"`.
 
-```bash
-git clone https://github.com/pidsana42-lgtm/dream-llm.git
-cd dream-llm
-pip install -e ".[dev]"
-pytest -v
-```
+### Migrating from Dream-LLM
 
----
+Use the `dream-subspace` distribution, `import dream_subspace`, and the
+`dream-subspace` CLI in place of the previous distribution, import, and CLI.
+Public Python symbols such as `BatchedDreamWalkContext` retain their names
+inside the new module. Reload tensor and state-dict checkpoints through the
+documented load APIs. Re-export compiled graphs with the new package to
+register the new PyTorch operator names.
 
 ## v0.5.0 engineering changes
 
@@ -95,7 +95,7 @@ device sharding, arbitrary remote code, custom state caches and encoder inputs
 require separate work.
 
 ```python
-from dream import discover_decoder_projections, collect_layer_bos_bases
+from dream_subspace import discover_decoder_projections, collect_layer_bos_bases
 
 # Explicit target selection works across MLP naming conventions and GPT-2 Conv1D.
 targets = discover_decoder_projections(model, min_dim=64, include_conv1d=True)
@@ -105,8 +105,8 @@ bases = {k: v.U for k, v in
          collect_layer_bos_bases(model, dreams, targets, rank=64, max_tokens=512).items()}
 ```
 
-Custom causal decoder: `dream quant --model /path/to/model --layer-path backbone.layers`
-(or `dream split` with the same argument). The path must refer to a nonempty
+Custom causal decoder: `dream-subspace quant --model /path/to/model --layer-path backbone.layers`
+(or `dream-subspace split` with the same argument). The path must refer to a nonempty
 `nn.ModuleList`; the library never silently selects an arbitrary vision tower.
 
 ## Quickstart
@@ -115,16 +115,16 @@ Custom causal decoder: `dream quant --model /path/to/model --layer-path backbone
 
 ```bash
 # Compress a supported CausalLM to real uint8 2-bit + shared INT8 <BOS> Core and save checkpoint
-dream split --model Qwen/Qwen2.5-3B-Instruct --rank 64 --group-size 64 --save dreamsplit_3b.pt
+dream-subspace split --model Qwen/Qwen2.5-3B-Instruct --rank 64 --group-size 64 --save dreamsplit_3b.pt
 
 # Or zero-data 3-bit DreamAWQ-BOS / DreamQuant-BOS (simulated fake-quant evaluation)
-dream quant --model Qwen/Qwen2.5-7B-Instruct --method dreamawq --bits 3
+dream-subspace quant --model Qwen/Qwen2.5-7B-Instruct --method dreamawq --bits 3
 ```
 
 ```python
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from dream import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit, fast_generate
+from dream_subspace import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit, fast_generate
 
 tok = AutoTokenizer.from_pretrained("Qwen/Qwen2.5-3B-Instruct")
 model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-3B-Instruct", torch_dtype=torch.float16).cuda()
@@ -145,7 +145,7 @@ out = fast_generate(reloaded, ids, max_new_tokens=128)
 
 ```python
 import torch
-from dream import (
+from dream_subspace import (
     sample_bos_dreams, get_decoder_layers, collect_layer_bos_bases,
     NullspaceOptimizerWrapper,
 )
@@ -172,7 +172,7 @@ scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=100)
 ### 3. `DreamWalk` Zero-Drift Batched Exploration
 
 ```python
-from dream import BatchedDreamWalkContext
+from dream_subspace import BatchedDreamWalkContext
 
 # Zero weight mutation, <15 MB hook overhead, G=3 independent walks in ONE forward pass!
 # Start conservative (sigma=0.08–0.15); raise to 0.25–0.30 for hard reasoning Pass@k.
@@ -183,7 +183,12 @@ with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, 
 
 ---
 
-## Key Verified Results
+## Historical experiment results
+
+The numbers below apply to the cited revisions, model configurations, and
+hardware. The CPU scope for this release candidate covers Dual-Gram,
+projection checkpoint resume, and restoration. The historical GPU benchmarks
+predate this release candidate.
 
 ### 1. Zero-Data 3-Bit Quantization across 7 Unified Models (`1B–7B`, `W3G128`, matched `8,192` tokens)
 
@@ -251,7 +256,7 @@ with BatchedDreamWalkContext(targets, bases, sigma=0.10, rank=16, batch_size=3, 
 `include_moe=True` packs all `E` experts of each sparse MoE layer into two real `uint8` bit-packed 2-bit banks (`gate+up` and `down`) that share **one** FP16 `<BOS>` basis `U_shared` per stage (Granite-MoE, Mixtral, Qwen2/3-MoE, OLMoE; `transformers 4.45–5.x`). At decode time, every MoE layer executes only two `z = x @ U_shared` projections and two fused Triton launches regardless of `E` and `top_k`, reading **only the routed experts' weights** (`k` of `E`). Basis and Hessian statistics come from all tokens entering the MoE block, eliminating expert starvation for unrouted experts. Passing `experts_only=True` keeps tiny attention layers in FP16 while packing 100% of MoE expert banks to 2-bit Shared-Core (`3.6×–3.7×` full-model VRAM reduction). Verified **`174/174` pytest tests passing on real Tesla T4 CUDA** (`torch 2.14.1+cu130`).
 
 ```python
-from dream import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit, fast_generate
+from dream_subspace import pack_model_dreamsplit_2bit, save_dreamsplit_2bit, load_dreamsplit_2bit, fast_generate
 
 # Pack all MoE experts (keeping tiny attention layers in FP16 for highest quality):
 pack_model_dreamsplit_2bit(
@@ -269,7 +274,7 @@ out = fast_generate(model, ids, max_new_tokens=128)  # compiled CUDA-graph decod
 | **`Granite-3.1-3B-A800M`** (`1,280` experts) | `6,607.5 → 1,764.8 MB` (**`3.74×` less**) | `1,877.4 MB` | `17.38 tok/s` | `3.02 tok/s` | `13.93 tok/s` (`0.80×`) | **`45.07 tok/s`** (**`2.59×` FP16**, `14.9×` PyTorch) | `19.099` *(FP16 `7.802`)* |
 | **`Granite-3.1-1B-A400M`** (`768` experts) | `2,669.7 → 739.7 MB` (**`3.61×` less**) | `840.2 MB` | `24.47 tok/s` | `4.34 tok/s` | `18.10 tok/s` (`0.74×`) | **`69.07 tok/s`** (**`2.82×` FP16**, `15.9×` PyTorch) | `39.871` *(FP16 `9.121`)* |
 
-> **Honest quality caveat for 2-bit MoE (`W2G64`):** Extreme 2-bit quantization of small sparse MoEs trades substantial perplexity for VRAM/speed (`Granite-3B` WikiText-2 PPL rises `7.802 → 19.099`; `Granite-1B` rises `9.121 → 39.871`). In the 128-token `merge_intervals` sample, `Granite-3B` outputs valid function signature, docstring, and sorting before truncating at the 128-token limit (prior to the merge loop, so functional correctness is unverified), while `Granite-1B` produces syntactically valid Python whose merge logic is **incorrect** (does not actually merge intervals). Use `W3G128` (`dream split` / simulated MoE or larger backbones) when higher fidelity is required.
+> **Honest quality caveat for 2-bit MoE (`W2G64`):** Extreme 2-bit quantization of small sparse MoEs trades substantial perplexity for VRAM/speed (`Granite-3B` WikiText-2 PPL rises `7.802 → 19.099`; `Granite-1B` rises `9.121 → 39.871`). In the 128-token `merge_intervals` sample, `Granite-3B` outputs valid function signature, docstring, and sorting before truncating at the 128-token limit (prior to the merge loop, so functional correctness is unverified), while `Granite-1B` produces syntactically valid Python whose merge logic is **incorrect** (does not actually merge intervals). Use `W3G128` (`dream-subspace split` / simulated MoE or larger backbones) when higher fidelity is required.
 
 **2. MoE Layer Microbenchmark (`M=1` token, rotating routed experts every step, basis projection included, dedicated Tesla T4):**
 
@@ -300,12 +305,12 @@ python benchmarks/bench_moe_2bit.py --model ibm-granite/granite-3.1-3b-a800m-ins
 
 We prefer being transparent about current scope and trade-offs:
 
-1. **Simulated vs. Real-Packed Quantization:** `dream quant` (`dream.quant`) performs *simulated* (fake-quantized FP16/BF16) GPTQ/AWQ for fast perplexity/accuracy benchmarking and does **not** reduce disk/VRAM footprint. Use `dream split` (`pack_model_dreamsplit_2bit` / `save_dreamsplit_2bit` / `load_dreamsplit_2bit`) for **real `uint8` 4×-packed 2-bit** VRAM and file-size reduction (`5.70×` transformer layer reduction).
+1. **Simulated vs. Real-Packed Quantization:** `dream-subspace quant` (`dream_subspace.quant`) performs *simulated* (fake-quantized FP16/BF16) GPTQ/AWQ for fast perplexity/accuracy benchmarking and does **not** reduce disk/VRAM footprint. Use `dream-subspace split` (`pack_model_dreamsplit_2bit` / `save_dreamsplit_2bit` / `load_dreamsplit_2bit`) for **real `uint8` 4×-packed 2-bit** VRAM and file-size reduction (`5.70×` transformer layer reduction).
 2. **2-Bit Inference Backend (`Triton` vs. Pure PyTorch):** On Linux/WSL2/Colab CUDA GPUs with Triton installed, `RealPacked2BitLinear` automatically dispatches inference decoding (`M <= 16` tokens, non-autograd) to our coalesced single-launch fused Triton 2-bit + INT8 core kernel (reaching `37.93 tok/s` compiled / `2.16×` FP16 eager on Tesla T4). Standard Windows PyTorch builds do not bundle Triton (use Linux, WSL2, or Colab for Triton acceleration), and batches with `M > 16` active tokens or inputs requiring gradients (`requires_grad=True`, e.g. LoRA training) automatically fall back to the pure-PyTorch path so autograd remains exact.
-3. **`<BOS>` Prior Tail Languages & Rare Domains:** `<BOS>` self-dreams protect capabilities proportionally to their prevalence in the model's unconditional prior. Low-frequency tail languages (e.g., Thai in a predominantly English/Chinese model such as `Qwen2.5-3B`) may degrade more at aggressive 2-bit compression than English/code/math.
+3. **Calibration coverage.** BOS samples may underrepresent tail languages and rare domains. Measure retention separately for the languages and tasks that matter to your workload.
 4. **DreamWalk Concurrency & Noise Scale:** Use `BatchedDreamWalkContext` (forward hooks, zero weight mutation, `<15 MB` overhead) whenever running batched rollouts or avoiding memory duplication. In-place `DreamWalkContext` restores weights bit-identically via snapshot copy (pass `backup_on_cpu=True` to avoid GPU RAM duplication), but is not safe for concurrent multi-request serving. Start with conservative `sigma=0.05–0.15` before pushing to `0.25–0.30`.
 5. **DreamNull Precision & Scope:** `NullspaceOptimizerWrapper` subclasses `torch.optim.Optimizer` (compatible with PyTorch LR schedulers), guards against pure-FP16 AdamW NaN underflow, and warns on pure-BF16 rounding leakage — keep trainable parameters in `torch.float32` (with `torch.amp.autocast` for fast FP16/BF16 forward/backward) for `<1e-6` core leakage. Freeze non-target layers manually if desired. Full GRPO/OPD training loops and paper benchmark reproduction scripts are released in the companion paper Zenodo archives.
-6. **Architecture, MoE & Checkpoint Safety:** `pack_model_dreamsplit_2bit()` and `quantize_model_dream()` raise a clear `RuntimeError` if 0 `nn.Linear` layers are found (e.g., legacy `GPT-2` `Conv1D`) and warn if unrouted/3D MoE experts are skipped. `pack_model_dreamsplit_2bit(..., include_moe=True)` bit-packs the experts of sparse MoE blocks (Granite-MoE, Mixtral, Qwen2/3-MoE, OLMoE; transformers 4.45 through 5.x) and leaves unrecognized MoE layouts untouched with a warning; `dreamsplit_quantize_moe_experts()` remains available for simulated MoE quantization. MoE checkpoints must be reloaded with a transformers version that uses the same MoE block layout. Checkpoints saved via `save_dreamsplit_2bit()` reload via `torch.load(..., weights_only=True)` and preserve non-packed parameter dtypes (FP16/BF16) without FP32 VRAM bloat.
+6. **Architecture and checkpoints.** Packing requires a supported projection and MoE layout. GPT-2 Conv1D has its own layout tests. Match the MoE block layout and model configuration when reloading packed checkpoints. Full CPU validation used PyTorch 2.9.1 and Transformers 5.15.1. Separate P0 checks passed with Transformers 4.57.1, which had known full-suite failures in packed generation and Qwen3/Gemma2 tiny-model paths.
 
 ---
 
@@ -316,7 +321,7 @@ dream-llm/
 ├── pyproject.toml
 ├── LICENSE
 ├── README.md
-├── src/dream/
+├── src/dream_subspace/
 │   ├── __init__.py       # Top-level exports
 │   ├── bos.py            # Unconditional <BOS> self-excavation, multi-arch & co-input grouping
 │   ├── nullspace.py      # DreamNull gradient hooks + AdamW-safe NullspaceOptimizerWrapper
@@ -328,7 +333,7 @@ dream-llm/
 │   ├── generate.py       # `fast_generate`: StaticCache + torch.compile CUDA-graph decoding
 │   ├── wanda.py          # DreamWanda-BOS & DreamSplit-Wanda (50% & 2:4 pruning)
 │   ├── sidefile.py       # DreamSide 1/2/3-bit base-recovery delta side files
-│   └── cli.py            # `dream` CLI entrypoint
+│   └── cli.py            # `dream-subspace` CLI entrypoint
 ├── examples/
 │   ├── quickstart_dreamsplit_2bit.py
 │   ├── quickstart_dreamnull_sft.py
@@ -347,14 +352,12 @@ dream-llm/
 
 ---
 
-## Related Work & Attribution
+## Related work and attribution
 
-`dream-llm` builds directly on and extends several prior lines of work that should be credited alongside this repository:
-
-- **BOS-Seeded Self-Calibration:** Williams, Chrysostomou & Aletras (*Self-calibration for Language Model Quantization and Pruning*, NAACL 2025, `arXiv:2410.17170`) introduced `<BOS>`-seeded model-generated calibration for GPTQ, AWQ, and pruning methods. `dream.quant` (`DreamQuant-BOS` / `DreamAWQ-BOS`) and `dream.wanda` evaluate and extend this mechanism; `DreamSplit` extends it with shared INT8 cores and real bit-packed dense/MoE Triton kernels.
-- **Low-Rank + 2-Bit Decomposition:** **CALDERA** (Saha et al., 2024, `arXiv:2405.18886`) introduced $Q + LR$ 2-bit plus low-rank weight decomposition; `DreamSplit` anchors the basis to shared `<BOS>` self-excavation across co-input dense projections and across all $E$ MoE experts with closed-form Exact Core Absorption.
-- **Nullspace Continual Learning:** **GPM** (Saha et al., ICLR 2021) and **Adam-NSCL** (Wang et al., CVPR 2021; `arXiv:2207.12061` and follow-ups such as **NSPO** ICLR 2026 / **OGE** 2026) pioneered orthogonal gradient projection to prevent forgetting; `DreamNull` eliminates external replay/old-task buffers by excavating the protected subspace solely from `<BOS>` self-dreams.
-- **Weight-Space Exploration & Pruning:** **PSN-RLVR** (`arXiv:2602.02555`) introduced isotropic parameter-space noise for reasoning RLVR (`DreamWalk` restricts noise to the `<BOS>` nullspace/spectral filter with zero-mutation batched hooks); **Wanda** (Sun et al., ICLR 2024) and **REAP** (Lasby et al., 2025) underpin dense 2:4 and physical MoE expert pruning.
+- **BOS self-calibration.** Williams, Chrysostomou and Aletras demonstrate BOS-seeded synthetic calibration for GPTQ, AWQ, SparseGPT and Wanda. Dream Subspace uses the same type of calibration for its compression routines and collects a basis from the activations for its subspace operations. [Self-calibration for Language Model Quantization and Pruning](https://aclanthology.org/2025.naacl-long.509/)
+- **Quantization and pruning.** GPTQ and AWQ are the references for the quantization routines, and Wanda supplies the activation-aware pruning score. See [third-party notices](THIRD_PARTY_NOTICES.md) for the source files, licenses, and modifications. Low-rank components combined with quantized weights also appear in [CALDERA](https://arxiv.org/abs/2405.18886), [LQ-LoRA](https://arxiv.org/abs/2311.12023), and [SVDQuant](https://arxiv.org/abs/2411.05007). [REAP](https://arxiv.org/abs/2510.13999) scores whole experts for pruning.
+- **Projection for editing and training.** AlphaEdit uses a null-space constraint for knowledge-edit updates. Moir estimates preservation statistics from text sampled by the model and uses them with AlphaEdit and MEMIT. The continual training wrapper here retains a weight anchor in the measured subspace. [AlphaEdit](https://arxiv.org/abs/2410.02355) · [Moir](https://arxiv.org/abs/2607.20433) · [Orthogonal Gradient Descent](https://proceedings.mlr.press/v108/farajtabar20a.html) · [Gradient Projection Memory](https://openreview.net/forum?id=3AOj0RCNC2) · [Adam-NSCL](https://arxiv.org/abs/2103.07113)
+- **Parameter-space exploration.** DreamWalk applies perturbations in the orthogonal complement of the measured basis. Parameter-space noise also appears in RL with verifiable rewards. Shu and colleagues use the name DreamWalk for controlling image style through diffusion guidance. [Parameter-space noise for RLVR](https://arxiv.org/abs/2602.02555) · [DreamWalk diffusion paper](https://arxiv.org/abs/2404.03145)
 
 ---
 
@@ -380,8 +383,8 @@ records, not a claim that the v2 versions are already published.
 Email: `thabunsri42@gmail.com` · ORCID: [`0009-0007-4565-6221`](https://orcid.org/0009-0007-4565-6221)
 
 ```bibtex
-@misc{thabunsri2026dreamllm,
-  title  = {dream-llm: Unified Zero-Data <BOS> Self-Excavation and Nullspace Toolkit for LLMs},
+@misc{thabunsri2026dreamsubspace,
+  title  = {{Dream Subspace}: LLM Calibration, Projection, and Compression},
   author = {Thabunsri, Pornsiri},
   year   = {2026},
   url    = {https://github.com/pidsana42-lgtm/dream-llm}

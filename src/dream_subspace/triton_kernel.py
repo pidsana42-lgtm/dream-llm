@@ -335,7 +335,7 @@ def _fused_op_impl(
 HAS_CUSTOM_OP = hasattr(torch.library, "custom_op")
 if HAS_CUSTOM_OP:
     _fused_op = torch.library.custom_op(
-        "dream_llm::fused_2bit_linear",
+        "dream_subspace::fused_2bit_linear",
         _fused_op_impl,
         mutates_args=(),
         schema=(
@@ -398,7 +398,7 @@ def triton_2bit_linear(
     if scales.shape[1] % ROW_ALIGN or scales.shape[1] < d_out:
         raise ValueError("Buffers are not in the coalesced layout; convert them with `to_triton_layout` first.")
     if torch.compiler.is_compiling():
-        return torch.ops.dream_llm.fused_2bit_linear(
+        return torch.ops.dream_subspace.fused_2bit_linear(
             x, qweight, scales, zeros, bias, z, A_q, A_s, d_out, group_size
         )
     return _launch_gemv(x, qweight, scales, zeros, bias, z, A_q, A_s, d_out, group_size, block_n, split_k)
@@ -617,7 +617,7 @@ def _moe_op_impl(
 
 if HAS_CUSTOM_OP:
     _moe_op = torch.library.custom_op(
-        "dream_llm::moe_2bit_shared_core",
+        "dream_subspace::moe_2bit_shared_core",
         _moe_op_impl,
         mutates_args=(),
         schema=(
@@ -701,7 +701,7 @@ def triton_moe_2bit_shared_core_forward(
     if _needs_grad(x, z, topk_weights):
         return _pytorch_moe(*args)
     if torch.compiler.is_compiling() and HAS_CUSTOM_OP:
-        return torch.ops.dream_llm.moe_2bit_shared_core(*args)
+        return torch.ops.dream_subspace.moe_2bit_shared_core(*args)
     if use_triton and not torch.compiler.is_compiling() and can_use_triton_moe(x, expert_ids, W_q):
         return _launch_moe(*args)
     return _pytorch_moe(*args)

@@ -2,11 +2,11 @@
 import torch
 import torch.nn as nn
 
-from dream.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers
-from dream.nullspace import NullspaceOptimizerWrapper, NullspaceProjector
-from dream.quant import awq_quantize_matrix, gptq_quantize_matrix
-from dream.sidefile import compress_delta_sidefile
-from dream.split import (
+from dream_subspace.bos import discover_co_input_groups, extract_bos_subspace, get_decoder_layers
+from dream_subspace.nullspace import NullspaceOptimizerWrapper, NullspaceProjector
+from dream_subspace.quant import awq_quantize_matrix, gptq_quantize_matrix
+from dream_subspace.sidefile import compress_delta_sidefile
+from dream_subspace.split import (
     RealPacked2BitLinear,
     SharedInt8Basis,
     dreamsplit_quantize_matrix,
@@ -14,8 +14,8 @@ from dream.split import (
     load_dreamsplit_2bit,
     save_dreamsplit_2bit,
 )
-from dream.walk import DreamWalkContext, apply_dreamwalk_noise
-from dream.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
+from dream_subspace.walk import DreamWalkContext, apply_dreamwalk_noise
+from dream_subspace.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
 
 
 def _synthetic_spd(d: int = 128, r_dom: int = 16, seed: int = 0) -> torch.Tensor:
@@ -183,7 +183,7 @@ def test_awq_and_sidefile():
 
 
 def test_batched_dreamwalk_zero_mutation_and_nullspace():
-    from dream import BatchedDreamWalkContext
+    from dream_subspace import BatchedDreamWalkContext
 
     torch.manual_seed(11)
     lin = nn.Linear(64, 48, bias=False).half()
@@ -250,7 +250,7 @@ def test_nullspace_lr_scheduler_and_precision_guards():
 
 
 def test_sample_bos_dreams_preserves_global_rng():
-    from dream.bos import sample_bos_dreams
+    from dream_subspace.bos import sample_bos_dreams
 
     class TinyGen(nn.Module):
         def __init__(self):
@@ -279,8 +279,8 @@ def test_sample_bos_dreams_preserves_global_rng():
 
 def test_gpt2_conv1d_no_linear_raises_clear_error():
     import pytest
-    from dream.quant import quantize_model_dream
-    from dream.split import pack_model_dreamsplit_2bit
+    from dream_subspace.quant import quantize_model_dream
+    from dream_subspace.split import pack_model_dreamsplit_2bit
 
     class FakeConv1DBlock(nn.Module):
         def __init__(self):
@@ -351,7 +351,7 @@ def test_save_load_2bit_weights_only_and_preserves_fp16_dtype(tmp_path):
 
 def test_moe_unrouted_experts_emit_warning():
     import pytest
-    from dream.split import pack_model_dreamsplit_2bit
+    from dream_subspace.split import pack_model_dreamsplit_2bit
 
     class FakeMoELayer(nn.Module):
         def __init__(self):
@@ -470,7 +470,7 @@ def test_discover_co_input_groups_ignores_empty_moe_tokens():
 
 
 def test_triton_2bit_kernel_parity_or_fallback():
-    from dream.triton_kernel import TRITON_AVAILABLE, can_use_triton_2bit
+    from dream_subspace.triton_kernel import TRITON_AVAILABLE, can_use_triton_2bit
 
     torch.manual_seed(17)
     d_out, d_in = 128, 130  # intentionally non-multiple of 4 to test edge masking!

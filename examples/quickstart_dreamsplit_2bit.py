@@ -2,7 +2,7 @@
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from dream import load_dreamsplit_2bit, pack_model_dreamsplit_2bit, save_dreamsplit_2bit
+from dream_subspace import load_dreamsplit_2bit, pack_model_dreamsplit_2bit, save_dreamsplit_2bit
 
 MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
 SAVE_PATH = "dreamsplit_3b_2bit.pt"

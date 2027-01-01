@@ -13,7 +13,7 @@ import warnings
 import torch
 import torch.nn as nn
 
-from dream.bos import projection_shape
+from dream_subspace.bos import projection_shape
 
 
 class NullspaceProjector:

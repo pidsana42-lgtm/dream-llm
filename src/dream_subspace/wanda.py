@@ -3,14 +3,16 @@
 Replaces external C4/WikiText calibration in Wanda (Sun et al., ICLR 2024) with <BOS> self-excavated
 activation norms ||X_BOS, j||_2, and optionally shields the <BOS> Core A* U^T (Exact Core Absorption)
 while applying hardware-accelerated 2:4 structured sparsity strictly to the Nullspace Residual R.
+
+See THIRD_PARTY_NOTICES.md for the Wanda reference and its license.
 """
 from __future__ import annotations
 
 import torch
 import torch.nn.functional as F
 
-from dream.bos import extract_bos_subspace
-from dream.split import quant_int8_per_col
+from dream_subspace.bos import extract_bos_subspace
+from dream_subspace.split import quant_int8_per_col
 
 
 @torch.no_grad()

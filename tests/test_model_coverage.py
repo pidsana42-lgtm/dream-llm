@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 import transformers as hf
-from dream import (
+from dream_subspace import (
     collect_layer_bos_bases, discover_decoder_projections, get_decoder_layers,
     load_dreamsplit_2bit, pack_model_dreamsplit_2bit, quantize_model_dream,
     save_dreamsplit_2bit, RealPacked2BitLinear,
@@ -114,7 +114,7 @@ def test_custom_decoder_path_and_exclude_router():
 
 
 def test_conv1d_nullspace_and_walk():
-    from dream import (NullspaceOptimizerWrapper, attach_nullspace_gradient_hooks,
+    from dream_subspace import (NullspaceOptimizerWrapper, attach_nullspace_gradient_hooks,
                        DreamWalkContext, BatchedDreamWalkContext, projection_weight)
     m=Conv1D(24,16)
     u=torch.linalg.qr(torch.randn(16,4)).Q

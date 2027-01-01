@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "dream-llm"
-version = "0.5.0"
-description = "Unified Zero-Data <BOS> Self-Excavation & Nullspace Toolkit for LLMs: DreamNull, DreamWalk, DreamQuant-BOS, DreamAWQ-BOS, DreamSplit (Dense & MoE), DreamWanda-BOS, and DreamSide."
+name = "dream-subspace"
+version = "0.6.0rc1"
+description = "LLM subspace toolkit for model-generated calibration, continual training, and compression."
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT AND Apache-2.0"
+license-files = ["LICENSE", "LICENSES/*.txt", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.10"
 authors = [
     {name = "Pornsiri Thabunsri", email = "thabunsri42@gmail.com"},
@@ -27,7 +28,6 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
@@ -41,7 +41,7 @@ dependencies = [
 dev = ["pytest>=7.0", "accelerate>=0.30.0", "datasets>=2.18.0"]
 
 [project.scripts]
-dream = "dream.cli:main"
+dream-subspace = "dream_subspace.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/pidsana42-lgtm/dream-llm"

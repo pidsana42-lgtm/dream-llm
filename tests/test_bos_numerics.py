@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from dream import collect_layer_bos_bases, extract_bos_subspace_dual_gram
+from dream_subspace import collect_layer_bos_bases, extract_bos_subspace_dual_gram
 
 
 def spectrum_matrix(n, d, singular, seed):
