@@ -82,17 +82,20 @@ only the selected projections, so unmodified layers retain their original shape.
 | Gemma2, Phi3, OLMo2 | Standard Linear | Yes | Offline tiny-config CPU tests |
 | OPT, GPT-NeoX, Falcon, BLOOM | Standard Linear | Yes | Offline tiny-config CPU tests |
 | GPT-2 | HF Conv1D, opt-in target discovery | Yes; transposed view | Offline CPU fake quant, packed roundtrip, sketch, both Walk contexts |
-| Granite-MoE, Mixtral, Qwen2/3-MoE, OLMoE | Supported expert layouts; routers stay floating | Explicit `include_moe=True` for supported blocks | Existing CPU layout tests and historical T4 results; not all model versions benchmarked |
-| Multimodal language decoders, custom causal decoders | Candidate known paths or explicit `layer_path` | Conditional on decoder forwarding and supported affine modules | Not end-to-end certified |
-| DeepSeek-style novel fused experts/MLA, state-space/hybrid, encoder-decoder, vision/audio towers | Matrix-level primitives where applicable | Not automatically certified | Requires dedicated adapters and validation |
+| Granite-MoE, Mixtral, Qwen2/3-MoE, OLMoE | Supported expert layouts; floating-point routers | `include_moe=True` packs supported experts | CPU layout tests and historical T4 results |
+| Qwen3.5 and Qwen3.8-27B architecture | Hybrid language blocks | Yes, with optional expert packing for Qwen3.5-MoE | Tiny dense and MoE CPU tests; pretrained Qwen3.5-0.8B text forward and generation smoke |
+| Qwen4 dense/MoE and Qwen3.8 Flash-Next architecture | Hybrid language blocks and supported experts | Yes, with `include_moe=True` for expert banks | Tiny CPU tests of packing, reload, and generation |
+| Whisper and Qwen3-ASR | Encoder and decoder transformer projections | Yes, with unlabeled audio calibration | Tiny CPU tests of native audio processing, packing, and reload |
+| Wav2Vec2, Wav2Vec2-BERT, Wav2Vec2-Conformer, HuBERT, WavLM (CTC) | Encoder transformer projections with observable inputs | Yes, with unlabeled audio calibration | Tiny CPU tests, including WAV-to-checkpoint CLI coverage with Wav2Vec2 |
+| Custom causal decoders | Known paths or explicit `layer_path` | Depends on decoder forwarding and affine modules | Validate each architecture |
 
-The tiny configurations use random weights (no pretrained model downloads),
-and validate mechanics, not downstream quality, speed or CUDA performance.
-Do not assume the fast compiled generation path or a specialized MoE layout works
-with every model. Use normal `model.generate` first for a new architecture.
-Single-device decoder-only forward replay is the supported model-level pipeline;
-device sharding, arbitrary remote code, custom state caches and encoder inputs
-require separate work.
+Tiny configurations use random weights and validate code paths. Task quality,
+ASR WER/CER, CUDA speed and full-sized Qwen3.8/Qwen4 compression remain unmeasured.
+The model-level pipeline uses one device. Qwen calibration targets language
+transformer blocks, and sampling and generation use the model's own attention
+and recurrent caches. Vision weights, MTP heads, embedding tables and other
+parameters outside the selected blocks stay in their original precision.
+WavLM attention projections that bypass module hooks remain floating point.
 
 ```python
 from dream_subspace import discover_decoder_projections, collect_layer_bos_bases
@@ -108,6 +111,54 @@ bases = {k: v.U for k, v in
 Custom causal decoder: `dream-subspace quant --model /path/to/model --layer-path backbone.layers`
 (or `dream-subspace split` with the same argument). The path must refer to a nonempty
 `nn.ModuleList`; the library never silently selects an arbitrary vision tower.
+
+### Recent Qwen and speech checkpoints
+
+The new native adapters were tested with Transformers **5.27.1** and PyTorch **2.9.1**.
+The public [Qwen3.8-27B config](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json)
+uses the Qwen3.5 architecture. [Qwen3.8 Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/config.json)
+uses the Qwen4 experimental MoE architecture. Qwen4 and Flash-Next compression
+has been tested with tiny configs. Full checkpoints require enough memory for
+the original model during packing.
+
+```bash
+dream-subspace split --model Qwen/Qwen3.5-0.8B --save qwen35-split.pt
+dream-subspace quant --model openai/whisper-tiny --audio clip1.wav --audio clip2.wav --save whisper-awq
+dream-subspace split --model Qwen/Qwen3-ASR-0.6B-hf --audio clip1.wav --save qwen-asr-split.pt
+```
+
+Repeat `--audio` to calibrate on multiple unlabeled clips. Use 16-bit PCM WAV
+at the processor's sample rate, typically 16 kHz. The CLI combines stereo channels
+into mono. Whisper and Qwen3-ASR generate decoder tokens for calibration.
+Use `--seq-len` to set the token limit per clip. For CTC, calibration runs on
+audio features or samples alone. Use the original processor and the model's
+native `generate` for ASR or the native forward plus processor decoding for CTC.
+
+In Python, pass a sequence or generator of preprocessed forward keyword
+mappings to `quantize_model_dream(model, calibration_batches=batches)` or
+`pack_model_dreamsplit_2bit(model, calibration_batches=batches)`.
+Include `decoder_input_ids` for Whisper. To build batches from WAV files, call
+`speech_calibration_batches` from `dream_subspace.speech`. Hybrid Qwen and
+speech calibration replay the native forward through each target block so
+earlier compressed blocks and architecture-specific masks are taken into account.
+
+#### Compatibility test results
+
+| CPU test run (Python 3.11.14, PyTorch 2.9.1) | Passed | Skipped |
+|---|---:|---:|
+| Full suite with Transformers 5.27.1 | 317 | 17 CUDA-only |
+| Full suite with Transformers 5.15.1 | 314 | 17 CUDA-only, 3 newer model/processor cases |
+| Final calibration regression checks with Transformers 5.27.1 | 53 | 0 |
+
+Qwen3.5-0.8B used a cached BF16 snapshot (revision
+`2fc06364715b967f1860aea9cf38778875588b17`). The model exposed 24
+decoder blocks and 150 supported projection targets, produced finite logits for
+a three-token prompt, and generated two additional tokens. The Qwen4-35B-A3B,
+Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen3-ASR-0.6B-hf config checks resolved to
+the model classes declared in their original configs. Packed-checkpoint tests
+on the tiny models checked reloaded logits and, for hybrid Qwen, generated tokens.
+The speech tests also checked that packed checkpoints preserve decoder generation
+settings and that the Wav2Vec2 CLI reloads both simulated and packed checkpoints.
 
 ## Quickstart
 

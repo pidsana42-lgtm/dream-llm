@@ -10,13 +10,16 @@ matrix objective and a different grid.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 import warnings
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from dream_subspace.bos import discover_co_input_groups, get_decoder_layers, projection_shape, projection_weight, sample_bos_dreams
+from dream_subspace.bos import discover_co_input_groups, projection_shape, projection_weight
+from dream_subspace.architecture import has_3d_expert_parameters
+from dream_subspace.calibration import calibration_layers
 
 
 def fit_group_qparams_mse(W_blk: torch.Tensor, bits: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -176,7 +179,7 @@ def awq_quantize_matrix(
 @torch.no_grad()
 def quantize_model_dream(
     model: nn.Module,
-    tokenizer,
+    tokenizer=None,
     bits: int = 3,
     group_size: int = 128,
     method: str = "dreamawq",
@@ -186,77 +189,32 @@ def quantize_model_dream(
     min_dim: int = 64,
     seed: int | None = 42,
     layer_path: str | None = None,
+    calibration_batches: Iterable[Mapping[str, torch.Tensor]] | None = None,
 ) -> nn.Module:
-    """In-place zero-data layer-by-layer quantization via DreamQuant-BOS (`gptq`) or DreamAWQ-BOS (`dreamawq`)."""
+    """Simulate GPTQ or AWQ with BOS samples or native model forward inputs.
+
+    Speech models require preprocessed audio in `calibration_batches`.
+    """
     if method not in ("dreamquant", "dreamawq"):
         raise ValueError(f"method must be 'dreamquant' or 'dreamawq', got {method!r}")
 
-    device = next(model.parameters()).device
-    dtype = next(model.parameters()).dtype
-    dream_seqs = sample_bos_dreams(
-        model, tokenizer, n_seqs=n_dreams, seq_len=seq_len, batch_size=min(16, n_dreams), seed=seed
+    layer_runs = calibration_layers(
+        model, tokenizer, calibration_batches, layer_path=layer_path,
+        n_dreams=n_dreams, seq_len=seq_len, batch_size=batch_size, seed=seed,
     )
-
-    layers = get_decoder_layers(model, layer_path=layer_path)
-    captured = []
-
-    def to_dev(obj, dev):
-        if torch.is_tensor(obj):
-            return obj.detach().to(dev)
-        if isinstance(obj, tuple):
-            return tuple(to_dev(x, dev) for x in obj)
-        if isinstance(obj, list):
-            return [to_dev(x, dev) for x in obj]
-        if isinstance(obj, dict):
-            return {k: to_dev(v, dev) for k, v in obj.items()}
-        return obj
-
-    class Catcher(nn.Module):
-        def __init__(self, orig):
-            super().__init__()
-            self.orig = orig
-            for a in ("layer_type", "layer_idx"):
-                if hasattr(orig, a):
-                    setattr(self, a, getattr(orig, a))
-        def forward(self, *args, **kwargs):
-            if args:
-                h_in, rest_args = args[0], args[1:]
-                kw_rest = kwargs
-            else:
-                kw_rest = dict(kwargs)
-                h_in = kw_rest.pop("hidden_states")
-                rest_args = ()
-            captured.append((h_in.detach().cpu(), to_dev(rest_args, "cpu"), to_dev(kw_rest, "cpu")))
-            raise ValueError("caught")
-
-    orig_l0 = layers[0]
-    layers[0] = Catcher(orig_l0)
-    try:
-        for i in range(0, len(dream_seqs), batch_size):
-            inp = torch.stack([s[:seq_len] for s in dream_seqs[i : i + batch_size]], dim=0).to(device)
-            try:
-                model(input_ids=inp, use_cache=False)
-            except ValueError as e:
-                if str(e) != "caught":
-                    raise
-    finally:
-        layers[0] = orig_l0
 
     quantized_count = 0
     skipped_unrouted = 0
     has_3d_experts = False
 
-    for layer in layers:
-        if any(p.ndim == 3 for p in layer.parameters()):
+    for layer, forwards in layer_runs:
+        if has_3d_expert_parameters(layer):
             has_3d_experts = True
         targets = [(n, m) for n, m in layer.named_modules() if (sh := projection_shape(m)) is not None and min(sh) >= min_dim and not ("router" in n.lower() or n.lower().endswith(".gate") or n.lower() == "gate")]
         if not targets:
             continue
         name_to_mod = dict(targets)
-        h0, a0, kw0 = captured[0]
-        g_rep, g_to_p = discover_co_input_groups(
-            layer, targets, lambda: layer(h0.to(device), *to_dev(a0, device), **to_dev(kw0, device))
-        )
+        g_rep, g_to_p = discover_co_input_groups(layer, targets, forwards[0])
         seen_names = {pn for pnames in g_to_p.values() for pn in pnames}
         skipped_unrouted += len(targets) - len(seen_names)
 
@@ -276,10 +234,12 @@ def quantize_model_dream(
                         abs_acc[g] = a if g not in abs_acc else abs_acc[g] + a
                 return hook
             hs.append(name_to_mod[rn].register_forward_hook(make_h(gid)))
-        for hc, ac, kwc in captured:
-            layer(hc.to(device), *to_dev(ac, device), **to_dev(kwc, device))
-        for h in hs:
-            h.remove()
+        try:
+            for forward in forwards:
+                forward()
+        finally:
+            for h in hs:
+                h.remove()
 
         for gid, pnames in g_to_p.items():
             if gid not in H_acc:
@@ -303,12 +263,6 @@ def quantize_model_dream(
                     projection_weight(mod).copy_(Q.to(mod.weight.dtype))
                     quantized_count += 1
 
-        new_cap = []
-        for hc, ac, kwc in captured:
-            out = layer(hc.to(device), *to_dev(ac, device), **to_dev(kwc, device))
-            h_next = out[0] if isinstance(out, tuple) else out
-            new_cap.append((h_next.detach().cpu(), ac, kwc))
-        captured = new_cap
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 

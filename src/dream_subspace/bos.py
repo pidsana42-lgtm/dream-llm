@@ -172,6 +172,8 @@ def sample_bos_dreams(
     """
     device = next(model.parameters()).device
     raw_bos = resolve_bos_token_id(tokenizer)
+    if seq_len == 1:
+        return [torch.tensor([raw_bos]) for _ in range(n_seqs)]
     was_training = model.training
     model.eval()
 
@@ -191,6 +193,7 @@ def sample_bos_dreams(
                 pad_token_id=raw_bos,
                 eos_token_id=None,
                 use_cache=True,
+                return_dict_in_generate=False,
             )
             for row in out:
                 out_seqs.append(row.detach().cpu())

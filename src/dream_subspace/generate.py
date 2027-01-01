@@ -17,6 +17,7 @@ from typing import Iterable
 import torch
 import torch.nn as nn
 
+from dream_subspace.architecture import is_hybrid_qwen, is_speech_model
 from dream_subspace.moe_split import RealPacked2BitSharedCoreMoE
 from dream_subspace.split import RealPacked2BitLinear
 from dream_subspace.triton_kernel import MAX_TRITON_ROWS
@@ -86,6 +87,36 @@ def _pick(logits: torch.Tensor, temperature: float, top_p: float, generator) -> 
     return order.gather(-1, torch.multinomial(probs, 1, generator=generator))
 
 
+def _generate_hybrid(model, input_ids, max_new_tokens, attention_mask, temperature, top_p,
+                     seed, eos_token_id, pad_token_id):
+    options = {
+        "attention_mask": attention_mask if attention_mask is not None else torch.ones_like(input_ids),
+        "max_new_tokens": max_new_tokens,
+        "do_sample": temperature > 0,
+        "return_dict_in_generate": False,
+    }
+    if temperature > 0:
+        options.update(temperature=temperature, top_p=top_p, top_k=0)
+    if eos_token_id is not None:
+        options["eos_token_id"] = eos_token_id
+    if pad_token_id is not None:
+        options["pad_token_id"] = pad_token_id
+    was_training = model.training
+    model.eval()
+    try:
+        if seed is None or temperature == 0:
+            return model.generate(input_ids=input_ids, **options)
+        devices = [input_ids.device.index] if input_ids.is_cuda else []
+        with torch.random.fork_rng(devices=devices):
+            torch.random.default_generator.manual_seed(seed)
+            if devices:
+                with torch.cuda.device(input_ids.device):
+                    torch.cuda.manual_seed(seed)
+            return model.generate(input_ids=input_ids, **options)
+    finally:
+        model.train(was_training)
+
+
 @torch.no_grad()
 def fast_generate(
     model: nn.Module,
@@ -108,16 +139,25 @@ def fast_generate(
         pad_token_id: Fills rows that stopped early. Defaults to the first stop token.
         compile: Defaults to True on CUDA and False elsewhere, where CUDA graphs do not apply.
 
-    All prompts in a batch must have the same length: padded batches are rejected, use `model.generate`.
+    Hybrid Qwen models use native generation to manage their attention and
+    recurrent caches. The compiled path for other models requires equal-length prompts.
     """
     if input_ids.ndim != 2 or input_ids.shape[1] == 0:
         raise ValueError(f"`input_ids` must have shape (batch, length >= 1), got {tuple(input_ids.shape)}.")
-    if attention_mask is not None and not bool(attention_mask.all()):
-        raise ValueError("`fast_generate` does not support padded batches; use `model.generate` instead.")
     if temperature < 0 or not 0 < top_p <= 1:
         raise ValueError("`temperature` must be >= 0 and `top_p` in (0, 1].")
+    if is_speech_model(model):
+        raise ValueError("Speech inference requires the model's native generate or CTC forward with audio inputs")
+    hybrid = is_hybrid_qwen(model)
+    if not hybrid and attention_mask is not None and not bool(attention_mask.all()):
+        raise ValueError("`fast_generate` does not support padded batches; use `model.generate` instead.")
     if max_new_tokens < 1:
         return input_ids
+    if hybrid:
+        if compile:
+            raise ValueError("Compiled fast_generate is unavailable for hybrid Qwen caches; use native generation")
+        return _generate_hybrid(model, input_ids, max_new_tokens, attention_mask, temperature,
+                                top_p, seed, eos_token_id, pad_token_id)
     batch, n_prompt = input_ids.shape
     if batch > MAX_TRITON_ROWS and any(
         isinstance(m, (RealPacked2BitLinear, RealPacked2BitSharedCoreMoE)) for m in model.modules()
