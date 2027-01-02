@@ -39,6 +39,7 @@ from dream_subspace.split import (
     save_packed_2bit,
 )
 from dream_subspace.triton_kernel import TRITON_AVAILABLE, triton_2bit_linear, triton_moe_2bit_shared_core_forward
+from dream_subspace.truth import DreamTruthGate, DreamTruthScore
 from dream_subspace.walk import BatchedDreamWalkContext, DreamWalkContext, apply_dreamwalk_noise
 from dream_subspace.wanda import dreamsplit_prune_matrix, prune_matrix_wanda
 
@@ -67,6 +68,8 @@ __all__ = [
     "BatchedDreamWalkContext",
     "DreamWalkContext",
     "apply_dreamwalk_noise",
+    "DreamTruthGate",
+    "DreamTruthScore",
     "gptq_quantize_matrix",
     "awq_quantize_matrix",
     "quantize_model_dream",
